@@ -47,7 +47,7 @@
   let handshake=window.sidebarSequence?Promise.resolve():null
   function ready(){
     if(!handshake)handshake=rpc('ui/initialize',{
-      appInfo:{name:'Better Sidebar',version:'2.2.1'},
+      appInfo:{name:'Better Sidebar',version:'2.2.2'},
       appCapabilities:{},protocolVersion:'2026-01-26'
     }).then(()=>{
       post({method:'ui/notifications/initialized'})

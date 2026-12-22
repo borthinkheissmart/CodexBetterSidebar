@@ -55,11 +55,13 @@
     drawer.hidden=!hidden.length
     if(!hidden.length)drawer.open=false
     $('foldCount').textContent='已收起 · '+hidden.length
-    $('foldPreview').textContent=hidden.slice(0,3).map(n=>n.brief||n.task).join(' · ')+(hidden.length>3?' …':'')
-    put('foldRows',hidden.map(n=>`<div class="foldItem">
-      <button class="foldInfo txt" data-agent="${esc(n.id)}" title="${esc(n.path)}">
+    const folded=hidden.map(n=>({n,...describeTask(n)}))
+    const summaries=folded.map(info=>info.brief).filter(Boolean)
+    $('foldPreview').textContent=summaries.slice(0,3).join(' · ')+(summaries.length>3?' …':'')
+    put('foldRows',folded.map(({n,brief,extra,source})=>`<div class="foldItem">
+      <button class="foldInfo txt" data-agent="${esc(n.id)}" title="${esc([n.path,brief,source,extra].filter(Boolean).join(' · '))}">
         <small>${esc(n.task)} · ${esc(n.name)} · ${esc(statusLabel(n))}</small>
-        <span class="brief">${esc(n.brief||n.activity)}</span>
+        <span class="brief">${esc(brief||missingBrief(n))}</span>
       </button>
       <div class="foldActions"><button data-show-agent="${esc(n.id)}">放回</button>
       <button data-follow-agent="${esc(n.id)}">追加任务</button></div>
@@ -221,10 +223,10 @@
       const task=p?n.task||'子任务':'主代理'
       const agent=p?n.name||'子代理':'Codex'
       const status=statusLabel(n)
-      const brief=p?(n.brief?.trim()||(n.activity!==status&&n.activity)||
-        (settled(n)?'暂无结果摘要':'等待进度更新')):''
+      const info=p?describeTask(n):{extra:n.activity!==status&&n.activity}
+      const brief=p?(info.brief||missingBrief(n)):''
       const rows=brief?wrapLabel(brief,2,11,400):[]
-      const title=[status,task,brief,agent,n.activity!==brief&&n.activity!==status&&n.activity].filter(Boolean).join(' · ')
+      const title=[status,task,brief,agent,info.source,info.extra].filter(Boolean).join(' · ')
       cards.push(`<g transform="translate(${x} ${y})" role="button" tabindex="0" data-node="${esc(n.id)}" aria-label="${esc(title)}">
         <title>${esc(title)}</title>
         <rect width="138" height="${cardHeight(n.id)}" rx="10" fill="${p?'#25292f':'#203530'}" stroke="${p?'#434a54':'#3a7864'}"/>

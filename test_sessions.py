@@ -151,6 +151,68 @@ class SessionTests(unittest.TestCase):
         log("event_msg", type="task_started")
         self.assertEqual(brief(), "")
 
+    def test_encrypted_assignment_keeps_useful_work_separate_from_status(self):
+        self.add("root")
+        self.add("animation", "root")
+        def log(source, **p):
+            with self.log("animation").open("a", encoding="utf8") as f:
+                f.write(json.dumps({"type":source, "payload":p})+"\n")
+        def card():
+            node = get_thread("root")["nodes"][1]
+            self.assertNotIn("PRIVATE", str(node))
+            return node
+        log("session_meta", id="animation", subagent_history_start_ordinal=2)
+        log("event_msg", type="item_completed", item=dict(type="FileChange",changes={"PRIVATE.py":{}}))
+        log("event_msg", type="task_started")
+        log("response_item", type="agent_message", recipient="/root/animation",
+            content=[dict(type="input_text",text="Message Type: NEW_TASK\nPayload:\n"),
+                     dict(type="encrypted_content",encrypted_content="PRIVATE")])
+        log("event_msg", type="item_completed", thread_id="other",
+            item=dict(type="AgentMessage", content="PRIVATE from another thread"))
+        log("event_msg", type="item_completed", item=dict(type="Reasoning", summary_text="PRIVATE"))
+        self.assertEqual(card()["brief"], "")
+        log("event_msg", type="item_completed", item=dict(type="CommandExecution",
+            command=["pwsh","-Command","Get-ChildItem -Path PRIVATE"],exit_code=0))
+        self.assertEqual(card()["brief"], "已查看项目目录")
+        log("event_msg", type="item_completed", item=dict(type="FileChange",status="completed",
+            changes={r"D:\PRIVATE\motion.js":dict(type="add",content="PRIVATE"*6000)}))
+        log("event_msg", type="item_completed", item=dict(type="CommandExecution",
+            command=["cat","PRIVATE"],exit_code=0,aggregated_output="PRIVATE"))
+        log("response_item", type="function_call_output", output="PRIVATE")
+        node = card()
+        self.assertEqual((node["status"],node["activity"]), ("working","处理工具结果"))
+        self.assertEqual(node["work"], "已新增 motion.js")
+        self.assertEqual(node["brief"], node["work"])
+        self.assertEqual(get_sessions(self.workspace)["nodes"][1]["brief"],node["brief"])
+        log("event_msg", type="item_completed", item=dict(type="AgentMessage",phase="commentary",
+            content=[dict(type="Text",text="我正在调整移动动画。")]))
+        log("response_item", type="message", role="assistant", content="处理工具结果")
+        log("response_item", type="function_call_output", output="PRIVATE")
+        self.assertEqual(card()["brief"],"正在调整移动动画")
+        log("event_msg", type="task_complete",
+            last_agent_message="已完成 [motion.js](D:/PRIVATE/motion.js)，包含移动和转向动画。")
+        self.assertEqual(card()["brief"],"包含移动和转向动画")
+        log("event_msg", type="task_started")
+        self.assertEqual((card()["brief"],card()["work"]), ("",""))
+
+    def test_work_ignores_failed_events_and_private_paths(self):
+        self.add("root")
+        self.add("child","root")
+        def item(**data):
+            with self.log("child").open("a",encoding="utf8") as f:
+                f.write(json.dumps(dict(type="event_msg",payload=dict(type="item_completed",item=data)))+"\n")
+            return get_thread("root")["nodes"][1]["brief"]
+        self.log("child").write_text(json.dumps(dict(type="session_meta",
+            payload=dict(id="child",subagent_history_start_ordinal=1)))+"\n",encoding="utf8")
+        self.assertEqual(item(type="CommandExecution",command=["pytest"],exit_code=1),"")
+        self.assertEqual(item(type="FileChange",status="failed",changes={"PRIVATE.txt":{}}),"")
+        self.assertEqual(item(type="AgentMessage",phase="analysis",content="PRIVATE"),"")
+        self.assertEqual(item(type="CommandExecution",command=["node","--test","PRIVATE"],exit_code=0),
+                         "已运行测试")
+        for path in (".env", "D:/PRIVATE/secret.pem", "keys/token.json", "auth/PRIVATE.txt"):
+            self.assertEqual(item(type="FileChange",changes={path:dict(type="update")}),"已修改 1 个文件")
+        self.assertEqual(item(type="FileChange",changes={"PRIVATE.txt":{},"PRIVATE.env":{}}),"已修改 2 个文件")
+
     def test_unavailable(self):
         self.assertFalse(get_sessions(self.workspace)["nodes"])
         with patch.dict(os.environ, CODEX_HOME=str(self.workspace)):

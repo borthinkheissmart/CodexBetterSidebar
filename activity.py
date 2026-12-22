@@ -54,10 +54,17 @@ def brief(text, final=False):
     if len(re.findall(r"[\u4e00-\u9fff]", compact)) > 6:
         text = re.sub(r"(?<=[\u4e00-\u9fff]) +(?=[\u4e00-\u9fff])", "", compact)
     clauses = [s.strip(" \t-•") for s in re.split(r"[。！？；，\n]|(?<=[.!?])\s+", text)]
-    clauses = [s for s in clauses if len(s) >= 3 and not s.startswith(("<", "Message Type:"))]
+    clauses = [s for s in clauses if len(s) >= 3 and not s.startswith(("<", "Message Type:"))
+               and s not in ("处理工具结果", "处理结果", "更新进度", "调用工具", "开始执行",
+                             "正在处理", "本轮完成", "已完成", "已收到", "明白了", "运行中")]
     if not clauses:
         return ""
     chosen = clauses[0]
+    # A file-only lead such as "已完成 effects.js，包含…" hides the actual deliverable.
+    if (final and len(clauses) > 1 and
+            re.fullmatch(r"(?:我)?已(?:经)?(?:完成|修改|更新|新增|实现)\s*[\w.+-]+\.\w+", chosen) and
+            re.match(r"^(?:包含|包括|支持|实现|新增|修复|提供|完成).{2,}", clauses[1])):
+        chosen = clauses[1]
     if not final:
         chosen = next((s for s in clauses if re.match(r"^(?:我)?(?:正在|现在在|接下来|下一步)", s)), chosen)
     chosen = re.sub(r"^我(?:正在|在)", "正在", chosen)

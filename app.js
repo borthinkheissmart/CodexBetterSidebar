@@ -25,6 +25,40 @@ function statusLabel(n){
   return Object.hasOwn(hints,n.activity)?hints[n.activity]:'待同步'
 }
 const isActive=n=>['running','waiting','input','tool','editing','working','collab'].includes(n.status)
+// These are lifecycle labels, not descriptions of what an agent is working on.
+// Older MCP workers send them in activity even when no brief is available.
+const genericActivity=new Set([...Object.keys(labels),...Object.values(labels),
+  '开始执行','更新进度','处理工具结果','执行命令','运行命令','编辑文件','检查分工',
+  '分派任务','追加任务','同步任务','等待子代理','等待输入','本轮完成','长时间无更新',
+  '等待活动记录','等待日志同步','未能读取活动记录','正在处理','等待进度更新',
+  '已收到','明白了','未知','unknown','[已隐藏]','正文未公开'])
+// Translate only an unambiguous, whole task label. Never claim a named task
+// as evidence that a specific action succeeded.
+const taskHints={
+  simulation:'模拟逻辑',physics:'物理模拟',gameplay:'玩法逻辑',rendering:'画面渲染',
+  fx:'特效制作',vfx:'视觉特效',effects:'特效制作',audio:'音频处理',animation:'动画制作',
+  ui:'界面开发',frontend:'前端开发',backend:'后端开发',database:'数据库',
+  docs:'文档编写',tests:'测试验证',testing:'测试验证',review:'代码审查',translation:'翻译'
+}
+function describeTask(n){
+  const specific=value=>{
+    const text=typeof value==='string'?value.trim().replace(/^长时间无更新\s*·\s*/,''):''
+    const key=text.toLowerCase().replace(/[。.…\s]+$/,'')
+    if(!key||genericActivity.has(key.replace(/^正在/,''))||genericActivity.has(key)||
+       [n.task,n.name,n.path,n.status].some(s=>typeof s==='string'&&s.trim().toLowerCase()===key))return ''
+    return text
+  }
+  const brief=specific(n.brief),work=specific(n.work),action=work||specific(n.activity)
+  if(brief&&brief!==work)return {brief,extra:brief.includes(action)?'':action}
+  const key=typeof n.task==='string'?n.task.trim().toLowerCase():''
+  const hint=Object.hasOwn(taskHints,key)?taskHints[key]:''
+  if(hint&&!action.includes(hint)){
+    if(action)return {brief:hint+' · '+action,source:'任务类型按名称推测'}
+    return {brief:hint+'（按名称推测）'}
+  }
+  return {brief:action}
+}
+const missingBrief=n=>isActive(n)||n.status==='pending'?'等待任务说明':'暂无结果摘要'
 const access=location.hash.slice(1)
 const nativePanel=window.sidebarPanel
 let session=new URLSearchParams(location.search).get('session')||'', repo='', tab='overview', sessions, git, files, page=12, epoch=0
@@ -73,11 +107,13 @@ function showTree(){
   function render(n,level=0){
     const color=n.parent?1+((nodes.indexOf(n)-1)%4):0
     const title=n.parent?`${n.task} · ${n.name}`:n.name
-    const sub=[n.activity,n.model].filter(Boolean).join(' · ')
+    const info=n.parent?describeTask(n):{extra:n.activity}
+    const brief=n.parent?(info.brief||missingBrief(n)):''
+    const sub=[info.extra,n.model].filter(Boolean).join(' · ')
     const kids=(children.get(n.id)||[]).map(c=>render(c,level+1)).join('')
-    return `<div class="node"><button class="row" data-agent="${esc(n.id)}" title="${esc([n.path,n.brief,sub].filter(Boolean).join(' · '))}">
+    return `<div class="node"><button class="row" data-agent="${esc(n.id)}" title="${esc([n.path,brief,info.source,sub].filter(Boolean).join(' · '))}">
       <span class="avatar c${color}">${icon(!n.parent?'root':paths[n.task]?n.task:'code',18)}</span>
-      <span class="txt"><strong>${esc(title)}</strong>${n.brief?`<span class="brief">${esc(n.brief)}</span>`:''}<small>${esc(sub)}</small></span>
+      <span class="txt"><strong>${esc(title)}</strong>${brief?`<span class="brief">${esc(brief)}</span>`:''}${sub?`<small>${esc(sub)}</small>`:''}</span>
       <span class="nodeMetrics"><span class="status ${esc(n.status)}">${esc(statusLabel(n))}</span><small data-clock="${esc(n.id)}"></small></span></button>
       ${kids?`<div class="${level<4?'children':''}">${kids}</div>`:''}</div>`
   }

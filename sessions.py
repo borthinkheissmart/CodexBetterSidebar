@@ -12,6 +12,7 @@ from pathlib import Path
 from threading import Lock
 
 from activity import brief, session_log, visible_text
+from files import _safe_name
 
 
 _LOCK = Lock()
@@ -43,6 +44,58 @@ def _label(value, fallback):
     ):
         return fallback
     return label[:60]
+
+
+def _file_work(changes):
+    """Show the result of a confirmed edit, never the path or the patch."""
+    if not isinstance(changes, dict) or not changes:
+        return ""
+    if len(changes) > 1:
+        return f"已修改 {len(changes)} 个文件"
+    path, change = next(iter(changes.items()))
+    if not isinstance(path, str) or not isinstance(change, dict):
+        return ""
+    action = {"add":"新增", "delete":"删除", "update":"修改"}.get(str(change.get("type")), "修改")
+    relative = re.sub(r"^(?:[A-Za-z]:)?/+", "", path.replace("\\", "/"))
+    name = relative.rsplit("/", 1)[-1]
+    if (not re.fullmatch(r"[\w][\w .+-]{0,55}", name) or
+            not _safe_name(relative) or not _label(name, "")):
+        name = "1 个文件"
+    return f"已{action} {name}"
+
+
+def _command_work(item):
+    """Only map recognized operations to fixed labels. Don't copy user input."""
+    if item.get("exit_code") != 0:
+        return ""
+    operations = item.get("parsed_cmd")
+    for parsed in operations if isinstance(operations, list) else []:
+        if isinstance(parsed, dict):
+            label = {"list_files":"已查看项目目录", "read":"已查阅文件",
+                     "search":"已搜索项目文件"}.get(str(parsed.get("type")))
+            if label:
+                return label
+    cmd = item.get("command")
+    if not isinstance(cmd, list) or not cmd or not all(isinstance(x,str) for x in cmd):
+        return ""
+    # A shell wrapper may be recorded as [pwsh, -Command, script] or [sh, -lc, script].
+    if len(cmd) >= 3 and cmd[-2].lower() in ("-command", "-c", "-lc"):
+        text = cmd[-1][:256]
+    else:
+        text = " ".join(cmd[:4])[:256]
+    text = text.lstrip(" (\t").lower()
+    for pattern, label in (
+        (r"get-childitem|ls|dir", "已查看项目目录"),
+        (r"get-content|cat|head|tail", "已查阅文件"),
+        (r"rg|grep|select-string", "已搜索项目文件"),
+        (r"git diff", "已核对代码改动"),
+        (r"node --check|python3? -m py_compile", "已检查语法"),
+        (r"(?:npm|pnpm|yarn|cargo|go) test|pytest|python3? -m (?:pytest|unittest)|node --test", "已运行测试"),
+        (r"(?:npm run|pnpm|yarn|cargo|go) build", "已运行构建"),
+    ):
+        if re.match(r"(?:" + pattern + r")(?:\s|$)", text):
+            return label
+    return ""
 
 
 def _path(value):
@@ -85,6 +138,8 @@ class _Tail:
         self.completed = 0
         self.model = ""
         self.summary = ""
+        self.file_work = ""
+        self.command_work = ""
         self.owned = False
         self.verified = False
         self.pending = {}
@@ -115,7 +170,7 @@ class _Tail:
             self.status, self.activity = _EVENTS[kind]
             self.pending.clear()
             if kind == "task_started":
-                self.summary = ""
+                self.summary = self.file_work = self.command_work = ""
             elif summarize and kind == "task_complete":
                 self.summary = brief(payload.get("last_agent_message"), final=True) or self.summary
             end = payload.get("completed_at")
@@ -123,11 +178,23 @@ class _Tail:
             start = payload.get("started_at")
             if isinstance(start, (float, int)):
                 self.started = int(start)
+        elif record.get("type") == "event_msg" and kind == "item_completed" and summarize:
+            item = payload.get("item")
+            if not isinstance(item, dict):
+                return
+            if item.get("type") == "AgentMessage" and item.get("phase") in (None, "commentary", "final_answer"):
+                self.summary = brief(visible_text(item.get("content")),
+                                     item.get("phase") == "final_answer") or self.summary
+            elif item.get("status") in (None, "completed", "success", "succeeded"):
+                if item.get("type") == "FileChange":
+                    self.file_work = _file_work(item.get("changes")) or self.file_work
+                elif item.get("type") == "CommandExecution":
+                    self.command_work = _command_work(item) or self.command_work
         elif record.get("type") == "response_item":
             if kind == "agent_message" and summarize and payload.get("recipient") == child_path:
                 body = visible_text(payload.get("content"))
-                if body.startswith("Message Type: NEW_TASK"):
-                    self.summary = brief(body.partition("Payload:")[2])
+                if body.startswith(("Message Type: NEW_TASK", "Message Type: FOLLOWUP_TASK")):
+                    self.summary = brief(body.partition("Payload:")[2]) or self.summary
             elif kind == "message" and payload.get("role") == "assistant" and payload.get("phase") in (None, "commentary", "final_answer"):
                 if summarize:
                     self.summary = brief(visible_text(payload.get("content")),
@@ -153,8 +220,8 @@ class _Tail:
             return
         if self.version and (size <= self.size or self.version[0] != stat.st_ino):
             self.__init__()
-        # Skip inherited records once. Only child-owned visible messages may
-        # supply a brief. Never use arguments, reasoning or tool output.
+        # Only child-owned visible messages and completed operation metadata
+        # contribute to a brief. No tool arguments, reasoning, output or diffs.
         with path.open("rb") as stream:
             if child_path and not self.offset:
                 first = stream.readline(_MAX_READ)
@@ -191,9 +258,10 @@ class _Tail:
                     continue
                 if not any(k in line[:140] for k in (b'"event_msg"', b'"response_item"', b'"turn_context"', b'"token_usage_record"')):
                     continue
-                # Large tool results still close their matching pending calls.
+                # Patches and tool results can be large even for a short label.
                 if len(line) > 32768 and not any(k in line[:512] for k in
-                        (b'"function_call_output"', b'"custom_tool_call_output"', b'"task_complete"')):
+                        (b'"function_call_output"', b'"custom_tool_call_output"', b'"task_complete"',
+                         b'"FileChange"', b'"AgentMessage"', b'"CommandExecution"')):
                     continue
                 try:
                     self.consume(json.loads(line), key, child_path)
@@ -212,7 +280,7 @@ def _node(row, parent, home):
     path = row["agent_path"] or ""
     task = _label(path.rsplit("/", 1)[-1], "子任务") if parent else _label(row["name"], "会话 " + row["id"][-6:])
     status, activity, started = "unavailable", "未能读取活动记录", row["created_at"]
-    summary = ""
+    summary = work = ""
     try:
         log = session_log(home, row)
         params = (log, row["id"], path if parent else "")
@@ -220,6 +288,7 @@ def _node(row, parent, home):
         tail.update(*params)
         status, activity = tail.status, tail.activity
         summary, model, completed = tail.summary, tail.model, tail.completed
+        work = tail.file_work or tail.command_work
         started = max(started, tail.started)
     except FileNotFoundError:
         status, activity = "pending", "等待日志同步"
@@ -233,7 +302,7 @@ def _node(row, parent, home):
         "role": _label(row["agent_role"], "subagent") if parent else "root",
         "path": _label(path, "/root" if not parent else ""), "task": task, "status": status,
         "updated": row["updated_at"], "started": started, "model":model, "completed":completed,
-        "activity": activity, "brief": summary, "tokens": row["tokens_used"] or 0,
+        "activity": activity, "brief": summary or work, "work": work, "tokens": row["tokens_used"] or 0,
     }
 
 

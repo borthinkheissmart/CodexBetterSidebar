@@ -106,11 +106,14 @@ function panelFixture(width=295,maxMapHeight=Infinity){
     return elements.get(id)
   }
   const context={
-    $,window:{},sessions:null,focusedAgent:'',esc:String,statusLabel:n=>n.status,isActive:()=>false,
+    $,window:{},sessions:null,focusedAgent:'',nativePanel:true,fmt:String,
     put:(id,html)=>{$(id).html=html},render(){},getComputedStyle:()=>({fontFamily:'sans-serif'}),
     document:{scrollingElement:page,addEventListener(){},querySelectorAll:()=>[],createElement:$},
     setInterval(){},ResizeObserver:class{observe(){}}
   }
+  const app=fs.readFileSync(path.join(__dirname,'app.js'),'utf8')
+  vm.runInNewContext(app.slice(app.indexOf('const esc='),app.indexOf('const access='))+
+    app.slice(app.indexOf('function showTree'),app.indexOf('function lines(')),context)
   vm.runInNewContext(fs.readFileSync(path.join(__dirname,'features.js'),'utf8'),context)
   const topology=$('topology')
   const map=$('map')
@@ -131,12 +134,11 @@ function panelFixture(width=295,maxMapHeight=Infinity){
   const {project,draw}=context.window.sidebarFeatures
   const display=nodes=>{
     context.sessions={selected:nodes[0].id,nodes}
-    context.showTree=()=>display(nodes)
     const visible=project(nodes)
     draw(visible)
     return Array.from(visible,n=>n.id)
   }
-  return {$,display,page,wheel}
+  return {$,display,page,wheel,showTree:context.showTree}
 }
 const agent=(id,parent='',status='done',updated=1)=>({id,parent,status,updated,task:id,name:id,brief:id})
 
@@ -267,7 +269,7 @@ test('child cards keep status, task, progress and nickname separate across updat
     return $('map').html.split('data-node="a"')[1]
   }
   const lines=()=>Array.from(card().matchAll(/<text [^>]*>([^<]+)<\/text>/g),m=>m[1])
-  assert.deepEqual(lines(),['running','bindings','检查分组代码','Curie'])
+  assert.deepEqual(lines(),['运行中','bindings','检查分组代码','Curie'])
   child.brief='只读对照编辑器选区、分组代码和游戏日志，检查问题'
   assert.ok(card().includes(child.brief))
   const text=lines()
@@ -277,11 +279,60 @@ test('child cards keep status, task, progress and nickname separate across updat
   assert.equal(text[4],'Curie')
   child.brief=''
   child.activity='执行命令'
-  assert.deepEqual(lines(),['running','bindings','执行命令','Curie'])
+  assert.deepEqual(lines(),['运行中','bindings','等待任务说明','Curie'])
+  child.activity='测试分组快捷键'
+  assert.equal(lines()[2],'测试分组快捷键')
   child.activity=''
-  assert.equal(lines()[2],'等待进度更新')
   child.status='done'
   assert.equal(lines()[2],'暂无结果摘要')
+})
+
+test('summary uses concrete work, marks name hints, and never repeats generic tool labels',()=>{
+  const {display,$,showTree}=panelFixture()
+  const child={...agent('a','r','working'),task:'simulation',name:'DemoAgent',brief:'',activity:'处理工具结果'}
+  display([agent('r'),child])
+  const summary=()=>{
+    showTree()
+    const card=$('map').html.split('data-node="a"')[1]
+    const lines=Array.from(card.matchAll(/data-field="brief"[^>]*>([^<]+)<\/text>/g),m=>m[1])
+    assert.ok(lines.length<=2)
+    return lines.join('')
+  }
+  assert.equal(summary(),'模拟逻辑（按名称推测）')
+  assert.match($('tree').html,/模拟逻辑（按名称推测）/)
+  assert.doesNotMatch($('tree').html+$('map').html,/处理工具结果/)
+  child.task='fx'
+  child.brief='处理结果'
+  assert.equal(summary(),'特效制作（按名称推测）')
+  child.brief=child.work='已修改 effects.js'
+  assert.match(summary(),/特效制作.*已修改.*effects.js/)
+  assert.match($('map').html,/任务类型按名称推测/)
+  child.brief='制作爆炸烟尘'
+  assert.equal(summary(),child.brief)
+  assert.match($('tree').html,/制作爆炸烟尘.*已修改 effects.js/)
+  assert.doesNotMatch($('map').html,/推测/)
+  child.task='prefix_fx'
+  child.brief='PREFIX_FX'
+  assert.equal(summary(),child.work)
+  child.work=''
+  for(const placeholder of ['处理工具结果','正在调用工具…','执行命令','开始执行','更新进度','运行中','编辑文件','长时间无更新 · 处理工具结果','prefix_fx','DemoAgent']){
+    child.activity=child.brief=placeholder
+    assert.equal(summary(),'等待任务说明')
+  }
+})
+
+test('folded summaries preserve concrete work and escape text without stale status echoes',()=>{
+  const {display,$,showTree}=panelFixture()
+  const child={...agent('a','r','done'),task:'tests',brief:'本轮完成',work:'已测试 <demo>',activity:'更新进度'}
+  display([agent('r'),child])
+  $('foldDone').onclick()
+  assert.equal($('foldPreview').textContent,'测试验证 · 已测试 <demo>')
+  assert.match($('foldRows').html,/已测试 &lt;demo&gt;/)
+  assert.doesNotMatch($('foldRows').html,/本轮完成|更新进度|<demo>/)
+  child.brief='完成回归测试'
+  showTree()
+  assert.equal($('foldPreview').textContent,'完成回归测试')
+  assert.match($('foldRows').html,/class="brief">完成回归测试</)
 })
 
 test('top-down layout wraps siblings and reserves room for nested descendants',()=>{
