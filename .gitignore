@@ -1,0 +1,9 @@
+.access
+.assignments.json
+__pycache__/
+*.log
+*.sqlite*
+*.jsonl
+.env*
+dist/
+.venv/

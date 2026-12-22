@@ -1,0 +1,328 @@
+"""Read local Codex thread metadata and a limited set of lifecycle events."""
+
+import json
+import os
+import re
+import sqlite3
+import time
+from collections import defaultdict
+from contextlib import closing
+from functools import lru_cache
+from pathlib import Path
+from threading import Lock
+
+from activity import brief, session_log, visible_text
+
+
+_LOCK = Lock()
+_MAX_READ = 2 * 1024 * 1024
+_LOOKBACK = 32 * 1024 * 1024
+_TOOLS = {
+    "spawn_agent": "分派任务", "send_message": "同步任务", "followup_task": "追加任务",
+    "wait_agent": "等待子代理", "request_user_input_async": "等待输入",
+    "exec": "调用工具", "apply_patch": "编辑文件", "exec_command": "运行命令",
+    "js": "调用工具", "list_agents": "检查分工",
+}
+_EVENTS = {
+    "task_started": ("running", "开始执行"),
+    "task_complete": ("done", "本轮完成"),
+    "turn_aborted": ("stopped", "已中止"),
+    "error": ("error", "执行出错"),
+}
+_ACTIVE = {"running", "waiting", "input", "tool", "editing", "working", "collab"}
+_TOOL_STATE = {"wait_agent": "waiting", "request_user_input_async": "input",
+               "request_user_input": "input", "apply_patch": "editing",
+               "spawn_agent": "collab", "send_message": "collab", "followup_task": "collab"}
+
+
+def _label(value, fallback):
+    label = " ".join((value or "").split())
+    if not label or re.search(
+        r"(?i)password|token\s*[:=]|api[_ -]?key|secret|密码|密钥|Bearer\s|sk-|[a-z0-9_-]{30,}",
+        label,
+    ):
+        return fallback
+    return label[:60]
+
+
+def _path(value):
+    p = Path(value.removeprefix("\\\\?\\"))
+    if not p.is_absolute():
+        raise ValueError("Not an absolute path")
+    return p.resolve()
+
+
+def _threads(home, workspace):
+    db_path = home / "state_5.sqlite"
+    with closing(sqlite3.connect(db_path.as_uri() + "?mode=ro", uri=True, timeout=0.3)) as db:
+        db.row_factory = sqlite3.Row
+        # Never query the conversation preview, system prompt, or first user message.
+        db.execute("BEGIN")
+        rows = {}
+        for row in db.execute("""
+            SELECT id, cwd, rollout_path, created_at, updated_at, name, agent_nickname,
+                   agent_role, agent_path, thread_source, tokens_used
+              FROM threads WHERE archived = 0 AND thread_source IN ('user', 'subagent')
+        """):
+            try:
+                if row["cwd"] and _path(row["cwd"]).is_relative_to(workspace):
+                    rows[row["id"]] = row
+            except (OSError, ValueError, RuntimeError):
+                continue
+        children = defaultdict(list)
+        for parent, child in db.execute("SELECT parent_thread_id, child_thread_id FROM thread_spawn_edges"):
+            if child in rows and parent in rows and rows[child]["thread_source"] == "subagent":
+                children[parent].append(child)
+    return rows, children
+
+
+class _Tail:
+    def __init__(self):
+        self.offset = self.size = 0
+        self.version = None
+        self.status, self.activity = "pending", "等待活动记录"
+        self.started = 0
+        self.completed = 0
+        self.model = ""
+        self.summary = ""
+        self.owned = False
+        self.verified = False
+        self.pending = {}
+
+    def consume(self, record, key, child_path):
+        if not isinstance(record, dict):
+            return
+        payload = record.get("payload")
+        if not isinstance(payload, dict):
+            return
+        kind = payload.get("type")
+        if payload.get("thread_id", key) != key:
+            return
+        if child_path and self.verified and not self.owned:
+            if kind == "agent_message" and payload.get("recipient") == child_path:
+                self.owned = True
+            elif payload.get("thread_id") != key:
+                return
+        summarize = bool(child_path and self.verified and
+                         (self.owned or payload.get("thread_id") == key))
+        if record.get("type") in ("turn_context", "token_usage_record"):
+            if isinstance(payload.get("model"),str):
+                self.model = _label(payload["model"],"")
+            return
+        if not isinstance(kind, str):
+            return
+        if record.get("type") == "event_msg" and kind in _EVENTS:
+            self.status, self.activity = _EVENTS[kind]
+            self.pending.clear()
+            if kind == "task_started":
+                self.summary = ""
+            elif summarize and kind == "task_complete":
+                self.summary = brief(payload.get("last_agent_message"), final=True) or self.summary
+            end = payload.get("completed_at")
+            self.completed = int(end) if isinstance(end,(float,int)) else 0
+            start = payload.get("started_at")
+            if isinstance(start, (float, int)):
+                self.started = int(start)
+        elif record.get("type") == "response_item":
+            if kind == "agent_message" and summarize and payload.get("recipient") == child_path:
+                body = visible_text(payload.get("content"))
+                if body.startswith("Message Type: NEW_TASK"):
+                    self.summary = brief(body.partition("Payload:")[2])
+            elif kind == "message" and payload.get("role") == "assistant" and payload.get("phase") in (None, "commentary", "final_answer"):
+                if summarize:
+                    self.summary = brief(visible_text(payload.get("content")),
+                                         payload.get("phase") == "final_answer") or self.summary
+                if not self.pending and self.status not in ("done", "stopped", "error"):
+                    self.status, self.activity = "running", "更新进度"
+            if kind in ("function_call", "custom_tool_call"):
+                tool = str(payload.get("name"))
+                self.pending[str(payload.get("call_id"))] = tool
+            elif kind in ("function_call_output", "custom_tool_call_output"):
+                self.pending.pop(str(payload.get("call_id")), None)
+                self.status, self.activity = "working", "处理工具结果"
+            if self.pending:
+                tool = next(reversed(self.pending.values()))
+                self.status = _TOOL_STATE.get(tool, "tool")
+                self.activity = _TOOLS.get(tool, "调用工具")
+
+    def update(self, path, key, child_path):
+        stat = path.stat()
+        size = stat.st_size
+        version = (stat.st_ino, stat.st_mtime_ns, size)
+        if self.version == version:
+            return
+        if self.version and (size <= self.size or self.version[0] != stat.st_ino):
+            self.__init__()
+        # Skip inherited records once. Only child-owned visible messages may
+        # supply a brief. Never use arguments, reasoning or tool output.
+        with path.open("rb") as stream:
+            if child_path and not self.offset:
+                first = stream.readline(_MAX_READ)
+                if not first.endswith(b"\n"):
+                    return
+                header = json.loads(first)
+                if header.get("type") == "session_meta":
+                    meta = header["payload"]
+                    if meta.get("id") != key:
+                        raise ValueError("Session ID mismatch")
+                    self.verified = True
+                    ordinal = meta.get("subagent_history_start_ordinal")
+                    if isinstance(ordinal, int) and ordinal > 0:
+                        for _ in range(1, ordinal):
+                            if not stream.readline().endswith(b"\n"):
+                                return
+                        self.owned = True
+                        self.offset = stream.tell()
+            # A screenshot can occupy several MiB after task_started. Read
+            # bounded lines so that attachments don't displace lifecycle events.
+            start = max(self.offset, size - _LOOKBACK)
+            stream.seek(start)
+            skip = start > self.offset
+            while stream.tell() < size:
+                line = stream.readline(min(_MAX_READ, size-stream.tell()))
+                if not line:
+                    break
+                if not line.endswith(b"\n"):
+                    skip = True
+                    continue
+                self.offset = stream.tell()
+                if skip:
+                    skip = False
+                    continue
+                if not any(k in line[:140] for k in (b'"event_msg"', b'"response_item"', b'"turn_context"', b'"token_usage_record"')):
+                    continue
+                # Large tool results still close their matching pending calls.
+                if len(line) > 32768 and not any(k in line[:512] for k in
+                        (b'"function_call_output"', b'"custom_tool_call_output"', b'"task_complete"')):
+                    continue
+                try:
+                    self.consume(json.loads(line), key, child_path)
+                except (ValueError, RecursionError, OverflowError):
+                    continue
+        self.version, self.size = version, size
+
+
+@lru_cache(maxsize=128)
+def _tail(path, key, child_path):
+    return _Tail()
+
+
+def _node(row, parent, home):
+    model, completed = "", 0
+    path = row["agent_path"] or ""
+    task = _label(path.rsplit("/", 1)[-1], "子任务") if parent else _label(row["name"], "会话 " + row["id"][-6:])
+    status, activity, started = "unavailable", "未能读取活动记录", row["created_at"]
+    summary = ""
+    try:
+        log = session_log(home, row)
+        params = (log, row["id"], path if parent else "")
+        tail = _tail(*params)
+        tail.update(*params)
+        status, activity = tail.status, tail.activity
+        summary, model, completed = tail.summary, tail.model, tail.completed
+        started = max(started, tail.started)
+    except FileNotFoundError:
+        status, activity = "pending", "等待日志同步"
+    except (ValueError, RuntimeError, OSError, TypeError, AttributeError, KeyError):
+        pass
+    if status in _ACTIVE and time.time() - row["updated_at"] > 1800:
+        status, activity = "stale", "长时间无更新 · " + activity
+    return {
+        "id": row["id"], "parent": parent,
+        "name": _label(row["agent_nickname"], "子代理") if parent else "主代理",
+        "role": _label(row["agent_role"], "subagent") if parent else "root",
+        "path": _label(path, "/root" if not parent else ""), "task": task, "status": status,
+        "updated": row["updated_at"], "started": started, "model":model, "completed":completed,
+        "activity": activity, "brief": summary, "tokens": row["tokens_used"] or 0,
+    }
+
+
+def get_thread(thread_id, agent_id="", *, workspace=None):
+    """Resolve a single host-bound tree. Never infer a conversation by recency."""
+    empty = {"selected": "", "nodes": [], "tokens": 0}
+    if not isinstance(thread_id, str) or not thread_id:
+        return dict(empty, warning="尚未收到当前对话标识，请在本地对话中重新打开子代理。")
+    try:
+        home = Path(os.environ.get("CODEX_HOME") or Path.home() / ".codex").resolve()
+        uri = (home / "state_5.sqlite").as_uri() + "?mode=ro"
+        with closing(sqlite3.connect(uri, uri=True, timeout=.5)) as db:
+            db.row_factory = sqlite3.Row
+            records = db.execute("""
+                WITH RECURSIVE members(id, parent) AS (
+                    SELECT id, '' FROM threads
+                     WHERE id=? AND archived=0 AND thread_source IN ('user','subagent')
+                    UNION
+                    SELECT t.id, m.id FROM members m
+                      JOIN thread_spawn_edges e ON e.parent_thread_id=m.id
+                      JOIN threads t ON t.id=e.child_thread_id
+                     WHERE t.archived=0 AND t.thread_source='subagent'
+                )
+                SELECT t.id, m.parent, t.cwd, t.rollout_path, t.created_at, t.updated_at,
+                       t.name, t.agent_nickname, t.agent_role, t.agent_path, t.tokens_used
+                  FROM members m JOIN threads t ON t.id=m.id
+                 ORDER BY t.created_at, t.id
+            """, (thread_id,)).fetchall()
+        rows, children = {}, defaultdict(list)
+        for row in records:
+            if workspace is not None and not _path(row["cwd"]).is_relative_to(workspace):
+                continue
+            rows[row["id"]] = row
+            children[row["parent"]].append(row["id"])
+        if thread_id not in rows:
+            return dict(empty, warning="当前对话尚未写入本地索引，正在等待同步。")
+        stack, seen, nodes = [(thread_id, "")], set(), []
+        with _LOCK:
+            while stack:
+                key, parent = stack.pop()
+                if key in seen:
+                    continue
+                seen.add(key)
+                nodes.append(_node(rows[key], parent, home))
+                stack.extend((child, key) for child in reversed(children[key]))
+        value = dict(selected=thread_id, nodes=nodes, tokens=sum(n["tokens"] for n in nodes))
+        if agent_id in seen and agent_id != thread_id:
+            from activity import agent_activity
+            value["detail"] = agent_activity(home, rows[agent_id])
+        return value
+    except (sqlite3.Error, ValueError, TypeError, OSError, RuntimeError):
+        return dict(empty, warning="无法读取当前对话的本地记录。")
+
+
+def get_sessions(workspace: Path, selected: str = "") -> dict:
+    """Return non-archived conversation trees rooted within the workspace."""
+    result = {"sessions": [], "selected": "", "nodes": [], "tokens": 0}
+    try:
+        home = Path(os.environ.get("CODEX_HOME") or Path.home() / ".codex").resolve()
+        rows, children = _threads(home, Path(workspace).resolve())
+    except (sqlite3.Error, ValueError, OSError, RuntimeError):
+        return dict(result, warning="无法读取本地 Codex 会话索引")
+
+    trees = {}
+    for root, row in rows.items():
+        if row["thread_source"] != "user":
+            continue
+        tree = trees[root] = {}
+        stack = [(root, "")]
+        while stack:
+            key, parent = stack.pop()
+            if key in tree:
+                continue
+            tree[key] = parent
+            stack.extend((child, key) for child in sorted(
+                children[key], key=lambda k: rows[k]["created_at"], reverse=True))
+        result["sessions"].append({
+            "id": root, "title": _label(row["name"], "会话 " + root[-6:]),
+            "updated": max(rows[key]["updated_at"] for key in tree),
+        })
+    result["sessions"].sort(key=lambda item: item["updated"], reverse=True)
+    if not trees:
+        return result
+    if selected and selected not in trees:
+        return dict(result, warning="找不到所选会话。")
+    key = selected or result["sessions"][0]["id"]
+    result["selected"] = key
+    with _LOCK:
+        nodes = [_node(rows[k], parent, home) for k, parent in trees[key].items()]
+    result["nodes"] = nodes
+    result["tokens"] = sum(node["tokens"] for node in nodes)
+    return result
