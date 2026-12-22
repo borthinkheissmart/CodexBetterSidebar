@@ -276,52 +276,52 @@
     else frame()
   })
   resizer.observe(svg)
-  function scrollVertical(e,overMap=true){
+  function wheelPixels(e,viewportHeight){
     // Some Chromium hosts translate Shift + wheel to a horizontal wheel event.
     const delta=e.deltaY||e.deltaX
-    if(!delta)return
-    e.preventDefault()
-    const page=document.scrollingElement||document.documentElement
     // Speed up wheel notches while keeping small trackpad deltas precise.
-    // A page-mode event already moves a full screen.
-    const raw=delta*(e.deltaMode===1?16:e.deltaMode===2?page.clientHeight:1)
-    const pixels=e.deltaMode===2?raw:raw*(1+1.5*Math.min(1,Math.abs(raw)/40))
-    const pageRange=Math.max(0,page.scrollHeight-page.clientHeight)
-    let remaining=pixels
-    if(overMap&&graph&&svg.clientHeight&&lastNodes.length){
-      // Zoom changes the SVG viewBox, not the document's scroll height.
-      const viewport=svg.clientHeight/scale
-      let top=0,bottom=height
-      for(const [id,pos] of moved){
-        top=Math.min(top,pos.y-12)
-        bottom=Math.max(bottom,pos.y+cardHeight(id)+12)
-      }
-      const limit=Math.max(top,bottom-viewport)
-      // Even a fitted graph with little page overflow can move by half a
-      // viewport (up to 180 CSS px). Reverse from the margin back to the edge.
-      const travel=Math.min(180,svg.clientHeight*.5,(bottom-top)*scale*.5)
-      const slack=Math.max(0,(travel-pageRange)/scale-(limit-top))
-      const low=oy>limit?limit:top-slack,high=oy<top?top:limit+slack
-      const shift=pixels>0?Math.min(pixels/scale,Math.max(0,high-oy)):
-        Math.max(pixels/scale,Math.min(0,low-oy))
-      if(Math.abs(shift*scale)>=.01){
-        oy+=shift
-        remaining-=shift*scale
-        frame()
-      }
-    }
-    if(pageRange&&Math.abs(remaining)>=.5)page.scrollTop+=remaining
+    if(e.deltaMode===2)return delta*viewportHeight
+    const raw=delta*(e.deltaMode===1?16:1)
+    return raw*(1+1.5*Math.min(1,Math.abs(raw)/40))
   }
-  svg.addEventListener('wheel',e=>{
-    if(e.shiftKey||(!e.deltaY&&e.deltaX))return scrollVertical(e)
-    if(!e.deltaY)return
+  function panVertical(pixels){
+    const viewport=svg.clientHeight/scale
+    let top=0,bottom=height
+    for(const [id,pos] of moved){
+      top=Math.min(top,pos.y-12)
+      bottom=Math.max(bottom,pos.y+cardHeight(id)+12)
+    }
+    const limit=Math.max(top,bottom-viewport)
+    // Short graphs can pan independently of any content below the map.
+    const travel=Math.min(180/scale,viewport*.5,(bottom-top)*.5)
+    const slack=Math.max(0,travel-(limit-top))
+    const low=oy>limit?limit:top-slack,high=oy<top?top:limit+slack
+    const shift=pixels>0?Math.min(pixels/scale,Math.max(0,high-oy)):
+      Math.max(pixels/scale,Math.min(0,low-oy))
+    if(Math.abs(shift*scale)>=.01){
+      oy+=shift
+      frame()
+    }
+  }
+  const topology=$('topology')
+  topology.addEventListener('wheel',e=>{
+    // Consume the entire gesture, including at pan/zoom limits and over controls.
     e.preventDefault()
-    const rect=svg.getBoundingClientRect()
+    e.stopPropagation()
+    if(!graph||!svg.clientHeight||!lastNodes.length)return
+    if(e.shiftKey||(!e.deltaY&&e.deltaX))return panVertical(wheelPixels(e,svg.clientHeight))
+    if(!e.deltaY)return
     const step=e.deltaMode===0?Math.min(1,Math.abs(e.deltaY)/80):1
-    zoom(1.12**(-Math.sign(e.deltaY)*step),e.clientX-rect.left,e.clientY-rect.top)
+    const factor=1.12**(-Math.sign(e.deltaY)*step)
+    if(!svg.contains(e.target))return zoom(factor)
+    const rect=svg.getBoundingClientRect()
+    zoom(factor,e.clientX-rect.left,e.clientY-rect.top)
   },{passive:false})
   $('agents').addEventListener('wheel',e=>{
-    if(e.shiftKey&&!e.defaultPrevented&&!svg.contains(e.target))scrollVertical(e,false)
+    if(!e.shiftKey||e.defaultPrevented||topology.contains(e.target))return
+    e.preventDefault()
+    const page=document.scrollingElement||document.documentElement
+    page.scrollTop+=wheelPixels(e,page.clientHeight)
   },{passive:false})
   svg.onpointerdown=e=>{
     if(e.button!==0||active)return

@@ -20,7 +20,7 @@ class Panels(unittest.TestCase):
             for address in (stable,cached):
                 view = panels.dispatch('resources/read', {'uri':address})['contents'][0]
                 self.assertEqual(view['uri'],address)
-                self.assertIn('Better Sidebar · '+panels.VERSION.rsplit('.',1)[0],view['text'])
+                self.assertIn('Better Sidebar · '+panels.VERSION+'</span>',view['text'])
                 self.assertIn("version:'"+panels.VERSION+"'",view['text'])
 
     def test_resources(self):

@@ -13,7 +13,7 @@ from gitops import operate
 ROOT = Path(__file__).resolve().parent
 WORKSPACE = ROOT.parent
 MIME = "text/html;profile=mcp-app"
-VERSION = "2.2.0"
+VERSION = "2.2.1"
 VIEWS = {
     "show_agents": ("子代理", "agents", ("sessions",), "查看本地工作区的子代理分工和状态"),
     "show_git": ("Git", "git", ("git", "diff"), "查看本地 Git 变更、差异与提交图"),

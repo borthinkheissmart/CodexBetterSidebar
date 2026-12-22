@@ -91,15 +91,15 @@ test('chat preserves loaded pages and separates code and tool output from replie
   assert.match(chatFeed({events:[{kind:'message',label:'用户消息',text:'正文未公开'}]},{}),/正文未公开/)
 })
 
-function panelFixture(width=295){
+function panelFixture(width=295,maxMapHeight=Infinity){
   const elements=new Map()
   const page={scrollTop:0,clientHeight:700,scrollHeight:700}
   function $(id){
     if(!elements.has(id))elements.set(id,{
-      clientWidth:width,get clientHeight(){return parseInt(this.style.height)||500},style:{},
+      clientWidth:width,get clientHeight(){return Math.min(parseInt(this.style.height)||500,maxMapHeight)},style:{},
       contains(target){return target===this},
       setAttribute(name,value){this[name]=value},
-      addEventListener(name,fn){this[name]=fn},
+      addEventListener(name,fn,options){this[name]=fn;this[name+'Options']=options},
       getBoundingClientRect(){return {left:10,top:65}},
       getContext(){return {measureText:s=>({width:s.length*10})}}
     })
@@ -112,6 +112,22 @@ function panelFixture(width=295){
     setInterval(){},ResizeObserver:class{observe(){}}
   }
   vm.runInNewContext(fs.readFileSync(path.join(__dirname,'features.js'),'utf8'),context)
+  const topology=$('topology')
+  const map=$('map')
+  topology.contains=target=>[topology,map,$('fitMap')].includes(target)
+  function wheel(event,target=map){
+    const e={deltaMode:0,deltaX:0,deltaY:0,...event,target,
+      preventDefault(){this.defaultPrevented=true},
+      stopPropagation(){this.cancelBubble=true}}
+    if(topology.contains(target)){
+      assert.equal(topology.wheelOptions.passive,false)
+      topology.wheel(e)
+      assert.ok(e.defaultPrevented&&e.cancelBubble)
+    }
+    if(!e.cancelBubble)$('agents').wheel(e)
+    return e
+  }
+  map.wheel=wheel
   const {project,draw}=context.window.sidebarFeatures
   const display=nodes=>{
     context.sessions={selected:nodes[0].id,nodes}
@@ -120,7 +136,7 @@ function panelFixture(width=295){
     draw(visible)
     return Array.from(visible,n=>n.id)
   }
-  return {$,display,page}
+  return {$,display,page,wheel}
 }
 const agent=(id,parent='',status='done',updated=1)=>({id,parent,status,updated,task:id,name:id,brief:id})
 
@@ -147,7 +163,7 @@ test('plain wheel zooms around pointer and Shift scrolls without changing scale'
   assert.ok(Math.abs(view()[2]-before[2])<1e-8)
 })
 
-test('Shift wheel scrolls the panel past the map edge and pans a short graph',()=>{
+test('a short graph pans without moving the panel even when the panel can scroll',()=>{
   const {display,$,page}=panelFixture()
   display([agent('root'),agent('a','root','running')])
   const map=$('map')
@@ -160,45 +176,61 @@ test('Shift wheel scrolls the panel past the map edge and pans a short graph',()
   assert.ok(Math.abs(y())<1e-8)
   $('fitMap').onclick()
   page.scrollHeight=1200
+  page.scrollTop=123
   map.wheel(wheel)
-  assert.equal(page.scrollTop,300)
-  $('agents').wheel({...wheel,deltaMode:1,deltaY:3})
-  assert.equal(page.scrollTop,420)
+  const edge=y()
+  assert.ok(edge*scale>120)
+  map.wheel(wheel)
   map.wheel({...wheel,shiftKey:false,deltaY:0,deltaX:20})
-  assert.equal(page.scrollTop,455)
+  assert.equal(y(),edge)
+  assert.equal(page.scrollTop,123)
+  $('agents').wheel({...wheel,target:map,deltaMode:1,deltaY:3})
+  assert.equal(page.scrollTop,123)
+  $('agents').wheel({...wheel,target:$('foldBar'),deltaMode:1,deltaY:3})
+  assert.equal(page.scrollTop,243)
 })
 
 test('Shift wheel accelerates horizontal notches but preserves fine deltas and page units',()=>{
-  const {display,$,page}=panelFixture()
-  display([agent('r'),agent('a','r','running')])
+  const {display,$,page}=panelFixture(295,320)
+  display([agent('r'),...Array.from({length:18},(_,i)=>agent(String(i),'r','running'))])
   page.scrollHeight=3000
   const map=$('map')
+  const y=()=>Number(map.viewBox.split(' ')[1])*map.clientWidth/Number(map.viewBox.split(' ')[2])
   const wheel={shiftKey:true,deltaMode:0,deltaX:100,deltaY:0,preventDefault(){}}
   map.wheel(wheel)
-  assert.equal(page.scrollTop,250)
+  assert.ok(Math.abs(y()-250)<.001)
   map.wheel({...wheel,deltaX:2})
-  assert.ok(page.scrollTop>252&&page.scrollTop<253)
+  assert.ok(y()>252&&y()<253)
   map.wheel({...wheel,deltaX:-2})
-  assert.equal(page.scrollTop,250)
+  assert.ok(Math.abs(y()-250)<.001)
   map.wheel({...wheel,deltaMode:2,deltaX:1})
-  assert.equal(page.scrollTop,250+page.clientHeight)
+  assert.ok(Math.abs(y()-250-map.clientHeight)<.001)
+  assert.equal(page.scrollTop,0)
 })
 
-test('zoomed graph consumes only its remaining distance before shifting the page',()=>{
-  const {display,$,page}=panelFixture()
-  display([agent('r'),agent('a','r','running')])
+test('zoomed graph keeps wheel events inside both boundaries and over controls',()=>{
+  const {display,$,page,wheel}=panelFixture(295,320)
+  display([agent('r'),...Array.from({length:12},(_,i)=>agent(String(i),'r','running'))])
   page.scrollHeight=1800
+  page.scrollTop=160
   const map=$('map')
   const view=()=>map.viewBox.split(' ').map(Number)
-  const full=view()[3]
+  const full=parseInt(map.style.height)*view()[2]/map.clientWidth
   $('zoomIn').onclick()
   const before=view()
-  const scale=map.clientWidth/before[2]
-  map.wheel({shiftKey:true,deltaMode:0,deltaY:100,preventDefault(){}})
+  wheel({shiftKey:true,deltaY:1200})
   const after=view()
-  assert.ok(after[1]>before[1]&&after[1]+after[3]<=full+.001)
-  assert.ok(Math.abs(page.scrollTop+(after[1]-before[1])*scale-250)<.001)
+  assert.ok(after[1]>before[1]&&Math.abs(after[1]+after[3]-full)<2)
   assert.equal(after[2],before[2])
+  wheel({shiftKey:true,deltaY:1200},$('fitMap'))
+  assert.deepEqual(view(),after)
+  wheel({shiftKey:true,deltaY:-1200})
+  wheel({shiftKey:true,deltaY:-1200})
+  assert.ok(Math.abs(view()[1])<.001)
+  for(let i=0;i<30;i++)wheel({deltaY:-120},$('fitMap'))
+  assert.ok(view()[2]<before[2])
+  assert.equal(page.scrollTop,160)
+  assert.equal(wheel({deltaY:100},$('foldBar')).defaultPrevented,undefined)
 })
 
 test('only settled agents fold, keeping live, errored and waiting branches visible',()=>{
