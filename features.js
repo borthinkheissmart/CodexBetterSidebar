@@ -250,6 +250,7 @@
       moved.clear()
       active=null
       signature=''
+      clearNotice()
       if(box.open&&box.dataset.mode==='agent')box.close()
     }
     $('viewBar').hidden=!id
@@ -281,8 +282,11 @@
     if(!delta)return
     e.preventDefault()
     const page=document.scrollingElement||document.documentElement
-    const pixels=delta*(e.deltaMode===1?16:e.deltaMode===2?page.clientHeight:1)
-    const noPageScroll=page.scrollHeight<=page.clientHeight
+    // Speed up wheel notches while keeping small trackpad deltas precise.
+    // A page-mode event already moves a full screen.
+    const raw=delta*(e.deltaMode===1?16:e.deltaMode===2?page.clientHeight:1)
+    const pixels=e.deltaMode===2?raw:raw*(1+1.5*Math.min(1,Math.abs(raw)/40))
+    const pageRange=Math.max(0,page.scrollHeight-page.clientHeight)
     let remaining=pixels
     if(overMap&&graph&&svg.clientHeight&&lastNodes.length){
       // Zoom changes the SVG viewBox, not the document's scroll height.
@@ -292,10 +296,12 @@
         top=Math.min(top,pos.y-12)
         bottom=Math.max(bottom,pos.y+cardHeight(id)+12)
       }
-      const limit=bottom-viewport
-      // On a short, fully visible graph allow a small, reversible pan.
-      const slack=noPageScroll&&limit<=top?Math.min(60/scale,viewport*.25):0
-      const low=top-slack,high=Math.max(top,limit)+slack
+      const limit=Math.max(top,bottom-viewport)
+      // Even a fitted graph with little page overflow can move by half a
+      // viewport (up to 180 CSS px). Reverse from the margin back to the edge.
+      const travel=Math.min(180,svg.clientHeight*.5,(bottom-top)*scale*.5)
+      const slack=Math.max(0,(travel-pageRange)/scale-(limit-top))
+      const low=oy>limit?limit:top-slack,high=oy<top?top:limit+slack
       const shift=pixels>0?Math.min(pixels/scale,Math.max(0,high-oy)):
         Math.max(pixels/scale,Math.min(0,low-oy))
       if(Math.abs(shift*scale)>=.01){
@@ -304,7 +310,7 @@
         frame()
       }
     }
-    if(!noPageScroll&&Math.abs(remaining)>=.5)page.scrollTop+=remaining
+    if(pageRange&&Math.abs(remaining)>=.5)page.scrollTop+=remaining
   }
   svg.addEventListener('wheel',e=>{
     if(e.shiftKey||(!e.deltaY&&e.deltaX))return scrollVertical(e)
@@ -356,14 +362,19 @@
     content.scrollTop=0
   }
   let operation=0
-  box.onclose=()=>{operation++;content.replaceChildren();$('actionButtons').replaceChildren()}
+  box.onclose=()=>{
+    if(box.open)return
+    operation++
+    content.replaceChildren()
+    $('actionButtons').replaceChildren()
+  }
   $('cancelAction').onclick=()=>box.close()
   function button(label,fn,primary=false){
     const el=document.createElement('button')
     el.textContent=label
     if(primary)el.className='primary'
     el.onclick=async()=>{
-      if(el.disabled)return
+      if(el.disabled||el.hidden)return
       const generation=operation
       el.disabled=true
       note.textContent=''
@@ -372,41 +383,105 @@
       finally{el.disabled=false}
     }
     $('actionButtons').append(el)
+    return el
+  }
+  let notice=null,noticeTimer
+  function clearNotice(){
+    if(!notice)return
+    clearTimeout(noticeTimer)
+    notice.parentElement?.removeEventListener('close',clearNotice)
+    notice.remove()
+    notice=null
+  }
+  function deliveryNotice(message){
+    clearNotice()
+    const host=document.querySelector('dialog.activity[open]')||document.body
+    notice=document.createElement('div')
+    notice.setAttribute('role','status')
+    notice.style.cssText='position:fixed;bottom:12px;left:10px;right:10px;z-index:5;margin:auto;max-width:380px;padding:10px 12px;background:#203832;color:var(--mint);border:1px solid #31574e;border-radius:9px;box-shadow:0 4px 18px #0005;pointer-events:none'
+    notice.textContent=message
+    host.append(notice)
+    host.addEventListener('close',clearNotice,{once:true})
+    noticeTimer=setTimeout(clearNotice,8000)
   }
   const orders={assign:'分派任务',message:'发送消息',follow:'追加任务',stop:'请求停止'}
   function compose(kind,targetId=focusedAgent){
     const n=sessions?.nodes.find(node=>node.id===(kind==='assign'?root:targetId))
-    if(!n||!root)return
+    if(!n||!root||sessions.selected!==root)return
+    clearNotice()
+    const gen=++operation
     const target=kind==='assign'?'主代理':`${n.name} · ${n.path}`
     const context=root
+    const current=()=>gen===operation&&box.open&&root===context&&sessions?.selected===context
     const prompt=kind==='assign'?'请在当前对话中创建一个子代理，分派以下任务：':
       `请仅对当前对话中路径为 ${n.path}、名称为 ${n.name} 的子代理${kind==='stop'?'停止其当前任务，保留已完成的修改并报告状态。':kind==='follow'?'追加以下任务：':'转达以下消息：'}`
     open('agent',orders[kind],`<small>目标 · ${esc(target)}</small><p>${esc(prompt)}</p>`+
       (kind==='stop'?'':'<textarea id="orderText" maxlength="3500" rows="5" placeholder="输入具体要求…" aria-label="指令内容"></textarea>')+
-      '<small>通过当前主对话转交。执行情况以代理记录为准。</small>')
+      '<small>主对话忙时会排队。想立即引导本轮，请复制指令后在主输入框使用单次引导快捷键。</small>')
+    const input=$('orderText')
+    let manualCopy,unconfirmed=false
+    if(input)input.oninput=()=>{manualCopy?.remove();manualCopy=null;note.textContent=''}
     const text=()=>{
-      if(context!==root||!sessions?.nodes.some(v=>v.id===n.id))throw Error('对话已改变，请重新选择目标。')
-      const body=$('orderText')?.value.trim()
+      if(!current()||!sessions.nodes.some(v=>v.id===n.id))throw Error('对话已改变，请重新选择目标。')
+      const body=input?.value.trim()
       if(kind!=='stop'&&!body)throw Error('请先输入具体要求。')
       return prompt+(body?'\n'+body:'')
     }
-    button('复制指令',async()=>{
+    const guide='粘贴到主输入框，用单次引导快捷键发送（设置 → 通用 → 后续消息行为可查看）。'
+    const caution='请先检查主对话和队列，避免重复发送。'
+    const copy=button('复制引导',async()=>{
       const value=text()
-      try{await navigator.clipboard.writeText(value);note.textContent='已复制，请在对应的主对话里发送。'}
-      catch{const field=document.createElement('textarea');field.readOnly=true;field.value=value;content.append(field);field.select();note.textContent='按 Ctrl+C 复制到主对话。'}
+      const hint=unconfirmed?caution:guide
+      if(send)send.disabled=true
+      try{
+        await navigator.clipboard.writeText(value)
+      }catch{
+        if(!current())return
+        if(send)send.disabled=false
+        if(value!==text())return
+        if(!manualCopy){
+          manualCopy=document.createElement('textarea')
+          manualCopy.readOnly=true
+          manualCopy.setAttribute('aria-label','待复制的完整指令')
+          content.append(manualCopy)
+        }
+        manualCopy.value=value
+        manualCopy.focus()
+        manualCopy.select()
+        note.textContent='按 Ctrl+C 复制。'+hint
+        return
+      }
+      if(!current())return
+      if(send)send.disabled=false
+      if(value!==text())return
+      box.close()
+      deliveryNotice('已复制。'+hint)
     })
-    if(nativePanel)button('发送到主对话',async el=>{
+    const send=nativePanel&&button('交给主对话',async el=>{
       const value=text()
-      const gen=operation
-      el.hidden=true
+      if(input)input.readOnly=true
+      copy.disabled=true
+      note.textContent='正在提交，请勿重复发送…'
       try{
         await nativePanel.message(value)
-        if(gen===operation)note.textContent='请求已交给 Codex，请在主对话确认进度。'
-      }catch{
-        if(gen===operation)note.textContent='客户端未确认发送。请先查看主对话，若未收到可复制指令。'
+      }catch(err){
+        if(!current())return
+        copy.disabled=false
+        if(err?.notSent){
+          if(input)input.readOnly=false
+          note.textContent=(err.message||'未发送。')+' 可重试或复制引导。'
+        }else{
+          unconfirmed=true
+          el.hidden=true
+          note.textContent='客户端未确认发送。'+caution
+        }
+        return
       }
+      if(!current())return
+      box.close()
+      deliveryNotice('已交给主对话。若已排队，等「引导」按钮亮起后即可点击。请勿重复发送。')
     },true)
-    $('orderText')?.focus()
+    input?.focus()
   }
   $('assign').onclick=()=>compose('assign')
   async function gitRequest(payload){
@@ -487,6 +562,6 @@
     if(d?.change)change(d.change,d.path)
   })
   window.sidebarFeatures={draw,project,canFold,gitControls,fileActions,
-    dispose(){clearInterval(clockTimer);resizer.disconnect()}}
+    dispose(){clearNotice();clearInterval(clockTimer);resizer.disconnect()}}
   render()
 })()

@@ -237,7 +237,7 @@ def _node(row, parent, home):
     }
 
 
-def get_thread(thread_id, agent_id="", *, workspace=None):
+def get_thread(thread_id, agent_id="", *, workspace=None, before=None):
     """Resolve a single host-bound tree. Never infer a conversation by recency."""
     empty = {"selected": "", "nodes": [], "tokens": 0}
     if not isinstance(thread_id, str) or not thread_id:
@@ -258,7 +258,7 @@ def get_thread(thread_id, agent_id="", *, workspace=None):
                      WHERE t.archived=0 AND t.thread_source='subagent'
                 )
                 SELECT t.id, m.parent, t.cwd, t.rollout_path, t.created_at, t.updated_at,
-                       t.name, t.agent_nickname, t.agent_role, t.agent_path, t.tokens_used
+                       t.name, t.agent_nickname, t.agent_role, t.agent_path, t.tokens_used, t.thread_source
                   FROM members m JOIN threads t ON t.id=m.id
                  ORDER BY t.created_at, t.id
             """, (thread_id,)).fetchall()
@@ -282,7 +282,7 @@ def get_thread(thread_id, agent_id="", *, workspace=None):
         value = dict(selected=thread_id, nodes=nodes, tokens=sum(n["tokens"] for n in nodes))
         if agent_id in seen and agent_id != thread_id:
             from activity import agent_activity
-            value["detail"] = agent_activity(home, rows[agent_id])
+            value["detail"] = agent_activity(home, rows[agent_id], {k:rows[k] for k in seen}, before)
         return value
     except (sqlite3.Error, ValueError, TypeError, OSError, RuntimeError):
         return dict(empty, warning="无法读取当前对话的本地记录。")

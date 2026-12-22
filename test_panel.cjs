@@ -51,6 +51,46 @@ test('writes and chat messages are never replayed',async()=>{
   }
 })
 
+test('message rejection is distinct from ambiguous delivery and never replayed',async()=>{
+  for(const [reply,safe] of [[{result:{isError:true}},true],
+    [{error:{message:'Permission denied'}},true],[{error:closed},false]]){
+    const {api,calls}=bridge(req=>req.method==='ui/initialize'?{result:{}}:reply)
+    await assert.rejects(api.message('test'),err=>Boolean(err.notSent)===safe)
+    assert.equal(calls.filter(c=>c.method==='ui/message').length,1)
+  }
+})
+
+test('chat preserves loaded pages and separates code and tool output from replies',()=>{
+  const code=fs.readFileSync(path.join(__dirname,'app.js'),'utf8')
+  const core=code.slice(code.indexOf('const esc='),code.indexOf('const paths='))
+  const view=code.slice(code.indexOf('function mergeChat'),code.indexOf('function showActivity'))
+  const {chatFeed,mergeChat}=vm.runInNewContext(core+view+'\n;({chatFeed,mergeChat})')
+  const old={id:'1',chatTotal:3,earlier:0,chat:[{kind:'message',label:'主代理',text:'<img> **检查**'}]}
+  const page={id:'1',chatTotal:3,earlier:1,events:[{kind:'tool',text:'PRIVATE'}],chat:[
+    {kind:'reply',label:'Example',text:'完成\n~~~\nexample\n~~~'},
+    {kind:'message',unavailable:true,text:'正文不可见'}]}
+  mergeChat(old,page)
+  assert.equal(page.chat.length,3)
+  const next={...page,chatTotal:4,earlier:2,chat:[page.chat[2],{kind:'reply',text:'Later'}]}
+  mergeChat(page,next)
+  assert.equal(next.chat.length,4)
+  const html=chatFeed(next,{name:'Test'})
+  assert.match(html,/&lt;img&gt; <strong>检查/)
+  assert.match(html,/details class="chatCode"/)
+  assert.match(html,/details class="chatHidden"/)
+  assert.doesNotMatch(html,/PRIVATE|<img>|data-older|正文不可见/)
+  const legacy=chatFeed({events:[
+    ...Array(5).fill({kind:'message',label:'收到协作消息',text:'正文未公开'}),
+    {kind:'message',label:'任务指令',text:'检查布局'},
+    {kind:'reply',label:'最终回复',text:'已完成'}
+  ]},{name:'Test'})
+  assert.match(legacy,/另有 5 条协作记录/)
+  assert.doesNotMatch(legacy,/正文未公开/)
+  assert.equal(legacy.match(/<article/g).length,2)
+  assert.match(legacy,/检查布局[\s\S]+已完成/)
+  assert.match(chatFeed({events:[{kind:'message',label:'用户消息',text:'正文未公开'}]},{}),/正文未公开/)
+})
+
 function panelFixture(width=295){
   const elements=new Map()
   const page={scrollTop:0,clientHeight:700,scrollHeight:700}
@@ -113,18 +153,52 @@ test('Shift wheel scrolls the panel past the map edge and pans a short graph',()
   const map=$('map')
   const wheel={shiftKey:true,deltaMode:0,deltaY:120,preventDefault(){}}
   const y=()=>Number(map.viewBox.split(' ')[1])
+  const scale=map.clientWidth/Number(map.viewBox.split(' ')[2])
   map.wheel(wheel)
-  assert.ok(y()>0)
-  map.wheel({...wheel,deltaY:-60})
+  assert.ok(y()*scale>120&&y()*scale<=180)
+  map.wheel({...wheel,deltaY:-120})
   assert.ok(Math.abs(y())<1e-8)
   $('fitMap').onclick()
   page.scrollHeight=1200
   map.wheel(wheel)
-  assert.equal(page.scrollTop,120)
+  assert.equal(page.scrollTop,300)
   $('agents').wheel({...wheel,deltaMode:1,deltaY:3})
-  assert.equal(page.scrollTop,168)
+  assert.equal(page.scrollTop,420)
   map.wheel({...wheel,shiftKey:false,deltaY:0,deltaX:20})
-  assert.equal(page.scrollTop,188)
+  assert.equal(page.scrollTop,455)
+})
+
+test('Shift wheel accelerates horizontal notches but preserves fine deltas and page units',()=>{
+  const {display,$,page}=panelFixture()
+  display([agent('r'),agent('a','r','running')])
+  page.scrollHeight=3000
+  const map=$('map')
+  const wheel={shiftKey:true,deltaMode:0,deltaX:100,deltaY:0,preventDefault(){}}
+  map.wheel(wheel)
+  assert.equal(page.scrollTop,250)
+  map.wheel({...wheel,deltaX:2})
+  assert.ok(page.scrollTop>252&&page.scrollTop<253)
+  map.wheel({...wheel,deltaX:-2})
+  assert.equal(page.scrollTop,250)
+  map.wheel({...wheel,deltaMode:2,deltaX:1})
+  assert.equal(page.scrollTop,250+page.clientHeight)
+})
+
+test('zoomed graph consumes only its remaining distance before shifting the page',()=>{
+  const {display,$,page}=panelFixture()
+  display([agent('r'),agent('a','r','running')])
+  page.scrollHeight=1800
+  const map=$('map')
+  const view=()=>map.viewBox.split(' ').map(Number)
+  const full=view()[3]
+  $('zoomIn').onclick()
+  const before=view()
+  const scale=map.clientWidth/before[2]
+  map.wheel({shiftKey:true,deltaMode:0,deltaY:100,preventDefault(){}})
+  const after=view()
+  assert.ok(after[1]>before[1]&&after[1]+after[3]<=full+.001)
+  assert.ok(Math.abs(page.scrollTop+(after[1]-before[1])*scale-250)<.001)
+  assert.equal(after[2],before[2])
 })
 
 test('only settled agents fold, keeping live, errored and waiting branches visible',()=>{

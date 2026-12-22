@@ -207,6 +207,87 @@ class SessionTests(unittest.TestCase):
         self.assertEqual(data["events"][-1]["text"], "Result [已隐藏]")
         self.assertNotIn("detail", get_thread("parent","other"))
 
+    def test_chat_delivery_and_private_boundaries(self):
+        self.add("parent")
+        self.add("child", "parent")
+        self.add("other")
+        def write(key, source, **payload):
+            with self.log(key).open("a", encoding="utf8") as f:
+                f.write(json.dumps(dict(type=source, payload=payload,
+                    timestamp="2026-12-22T10:00:00Z"))+"\n")
+        def send(key, target, cid, message, method="send_message"):
+            write(key, "response_item", type="function_call", name=method,
+                  namespace="collaboration", call_id=cid,
+                  arguments=json.dumps(dict(message=message, extra="PRIVATE")))
+            write(key, "event_msg", type="item_completed", thread_id=key,
+                  item=dict(type="SubAgentActivity", id=cid, agent_thread_id=target,
+                            kind="started" if method=="spawn_agent" else "interacted"))
+        write("parent", "session_meta", id="parent")
+        send("parent", "other", "x", "PRIVATE", "spawn_agent")
+        send("parent", "child", "y", "Build the tests", "spawn_agent")
+        write("child", "session_meta", id="child", subagent_history_start_ordinal=2)
+        write("child", "response_item", type="message", role="user", content="PRIVATE")
+        write("child", "response_item", type="agent_message", author="/root/parent",
+              recipient="/root/child", content="Message Type: NEW_TASK\nPayload:\n")
+        send("child", "other", "z", "PRIVATE")
+        send("child", "parent", "a", "Almost done")
+        send("child", "parent", "b", "gAAAAA"+"a"*200)
+        write("child", "event_msg", type="item_completed", item=dict(type="AgentMessage",
+              content=[dict(type="Text",text="Done")],phase="final_answer"))
+        write("child", "response_item", type="message", role="assistant", content="Done")
+        write("child", "event_msg", type="task_complete", last_agent_message="Done")
+        chat = get_thread("parent", "child")["detail"]["chat"]
+        self.assertEqual([m["text"] for m in chat if not m["unavailable"]],
+                         ["Build the tests", "Almost done", "Done"])
+        self.assertEqual(len(chat),4)
+        self.assertIn("主代理",chat[0]["label"])
+        self.assertIn("→ 主代理",chat[1]["label"])
+        self.assertNotIn("PRIVATE", str(chat))
+        self.assertNotIn("gAAAAA", str(chat))
+
+    def test_encrypted_receipts_do_not_displace_last_reply(self):
+        self.add("parent")
+        self.add("child", "parent")
+        with self.log("child").open("w", encoding="utf8") as f:
+            def log(source, **p):
+                f.write(json.dumps(dict(type=source,payload=p))+"\n")
+            log("session_meta", id="child", subagent_history_start_ordinal=1)
+            log("response_item", type="message", role="assistant", content="Readable")
+            for _ in range(80):
+                log("response_item", type="agent_message", recipient="/root/child",
+                    content=[dict(type="input_text",text="Message Type: MESSAGE\nPayload:\n"),
+                             dict(type="encrypted_content",encrypted_content="PRIVATE")])
+        data = get_thread("parent","child")["detail"]
+        self.assertEqual(data["earlier"], 0)
+        self.assertEqual(data["chat"][0]["text"], "Readable")
+        self.assertEqual(len(data["chat"]), 81)
+        self.assertTrue(all(m["unavailable"] and not m["text"] for m in data["chat"][1:]))
+        self.assertNotIn("正文未公开", str(data))
+        self.assertNotIn("PRIVATE", str(data))
+        self.assertEqual(len(data["events"]), 1)
+
+    def test_chat_pages_survive_command_flood(self):
+        self.add("parent")
+        self.add("child", "parent")
+        with self.log("child").open("w", encoding="utf8") as f:
+            def log(source, **p):
+                f.write(json.dumps(dict(type=source,payload=p))+"\n")
+            log("session_meta", id="child", subagent_history_start_ordinal=1)
+            for n in range(65):
+                log("response_item", type="message", role="assistant", content=str(n))
+            for _ in range(180):
+                log("event_msg", type="item_completed", item=dict(type="CommandExecution",
+                    command=["echo", "COMMAND"]))
+        page = get_thread("parent","child")["detail"]
+        self.assertEqual(page["earlier"],5)
+        self.assertNotIn("COMMAND",str(page["chat"]))
+        older = dispatch("tools/call", {"name":"show_agents", "_meta":{"threadId":"parent"},
+                "arguments":{"kind":"sessions","agent":"child","before":5}})
+        previous = older["_meta"]["sidebar"]["value"]["detail"]
+        self.assertEqual(previous["earlier"],0)
+        self.assertEqual([e["text"] for e in previous["chat"]+page["chat"]],
+                         [str(i) for i in range(65)])
+
 
 if __name__ == "__main__":
     unittest.main()

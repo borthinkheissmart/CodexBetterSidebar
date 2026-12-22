@@ -85,7 +85,10 @@ class Sidebar(BaseHTTPRequestHandler):
                     from sessions import get_thread
                     result = dict(snapshot(kind, workspace, value, int(monotonic()/2)))
                     if result["selected"] == value:
-                        result["detail"] = get_thread(value, path, workspace=workspace).get("detail")
+                        before = int(query["before"][0]) if "before" in query else None
+                        if before is not None and before < 1:
+                            raise ValueError
+                        result["detail"] = get_thread(value, path, workspace=workspace, before=before).get("detail")
                 elif kind == "diff":
                     from gitdata import get_diff
                     result = get_diff(workspace, value, path)

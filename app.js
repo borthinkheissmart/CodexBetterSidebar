@@ -30,7 +30,7 @@ const nativePanel=window.sidebarPanel
 let session=new URLSearchParams(location.search).get('session')||'', repo='', tab='overview', sessions, git, files, page=12, epoch=0
 if(nativePanel) tab=nativePanel.tab
 let timer, requestId=0, errors={}, visibleCount=50
-let focusedAgent='',agentFilter='all',detailRoot=''
+let focusedAgent='',agentFilter='chat',detailRoot=''
 const stamp=t=>t?new Date(t*1000).toLocaleString('zh-CN',{hour12:false}):'—'
 const fmt=t=>Intl.NumberFormat('en',{notation:'compact',maximumFractionDigits:1}).format(t||0)
 const empty=s=>`<div class="empty">${esc(s)}</div>`
@@ -45,9 +45,11 @@ function picker(id,items,value){
   $(id).title=$(id).selectedOptions[0]?.text||''
   $(id).parentElement.hidden=!items.length
 }
-async function api(kind,id='',path=''){
-  if(nativePanel)return nativePanel.read(kind,id,path)
-  const response=await fetch('/api/'+kind+'?'+new URLSearchParams({id,path}),{headers:{'X-Sidebar':access},signal:AbortSignal.timeout(15000)})
+async function api(kind,id='',path='',before){
+  if(nativePanel)return nativePanel.read(kind,id,path,before)
+  const params=new URLSearchParams({id,path})
+  if(before)params.set('before',before)
+  const response=await fetch('/api/'+kind+'?'+params,{headers:{'X-Sidebar':access},signal:AbortSignal.timeout(15000)})
   if(response.status===403)throw Error('请用 Start.cmd 显示的完整本地链接打开。')
   const data=await response.json()
   if(!response.ok)throw Error(data.error||'读取失败')
@@ -82,7 +84,7 @@ function showTree(){
   put('tree',nodes.length?(children.get('')||[]).map(n=>render(n)).join('')+
     (nodes.length===1?empty('此会话暂无子代理'):''):empty(warning||errors.sessions||'此工作区暂无本地会话'))
   window.sidebarFeatures?.draw(shown)
-  if(focusedAgent&&sessions?.detail)showActivity()
+  if(focusedAgent)showActivity()
 }
 function lines(path){
   const i=path.lastIndexOf('/')
@@ -207,6 +209,8 @@ async function refresh(manual=false){
       if(current!==epoch)return
       delete errors[kind]
       if(kind==='sessions'){
+        if(focusedAgent&&data.selected===detailRoot&&sessions?.selected===detailRoot)
+          mergeChat(sessions.detail,data.detail)
         sessions=data
         if(data.warning)errors.sessions=data.warning
         if(!nativePanel&&data.selected)session=data.selected
@@ -281,7 +285,7 @@ function agentInfo(id){
   detailRoot=sessions.selected
   if(node.parent){
     focusedAgent=id
-    agentFilter='all'
+    agentFilter='chat'
     document.querySelector('dialog').classList.add('activity')
     detail(node.name+' · '+node.task)
     $('detail').innerHTML=empty('正在读取此代理的对话…')
@@ -301,41 +305,125 @@ function closeAgent(){
   $('detail')._html=null
   detailRoot=focusedAgent=''
 }
-function showActivity(){
+// Pages use absolute indices from the start of this one agent's conversation.
+// Keep already loaded messages as the live window advances on refresh.
+function mergeChat(older,newer){
+  if(!older?.chat||!newer?.chat||older.id!==newer.id||
+     older.earlier>=newer.earlier||older.earlier+older.chat.length<newer.earlier||
+     older.chatTotal>newer.chatTotal)return
+  newer.chat=older.chat.slice(0,newer.earlier-older.earlier).concat(newer.chat)
+  newer.earlier=older.earlier
+}
+async function earlierChat(button){
+  const agent=focusedAgent,root=detailRoot,view=requestId
+  const before=sessions?.detail?.earlier
+  if(!before||!agent||!root||button.disabled)return
+  button.disabled=true
+  button.textContent='正在读取…'
+  try{
+    const data=await api('sessions',root,agent,before)
+    if(view!==requestId||agent!==focusedAgent||root!==detailRoot||
+       root!==sessions?.selected||data.selected!==root||sessions.detail?.id!==agent)return
+    if(data.detail?.id!==agent||!(data.detail.earlier<before))throw Error()
+    mergeChat(data.detail,sessions.detail)
+    if(agentFilter==='chat')showActivity(true)
+  }catch{
+    button.disabled=false
+    button.textContent='读取失败，点击重试'
+  }
+}
+// Render only a small, escaped subset of Markdown. Incoming HTML, links and
+// images must never load resources or create interactive elements.
+function chatText(text){
+  const lines=[],code=[]
+  let fence=''
+  function closeCode(){
+    lines.push(`<details class="chatCode"><summary>代码 · ${code.length} 行</summary><pre>${esc(code.join('\n'))}</pre></details>`)
+    code.length=0
+    fence=''
+  }
+  for(const line of text.split(/\r?\n/)){
+    if(fence){
+      if(line.trim()===fence)closeCode()
+      else code.push(line)
+      continue
+    }
+    const marker=line.match(/^\s*(`{3,}|~{3,})[^`~]*$/)
+    if(marker){fence=marker[1];continue}
+    const inline=esc(line.replace(/^[-*] /,'• '))
+      .replace(/`([^`]+)`|\*\*([^*]+)\*\*/g,(_,literal,bold)=>
+        literal?`<code>${literal}</code>`:`<strong>${bold}</strong>`)
+    lines.push(inline.replace(/^#{1,6}\s+(.+)$/,'<strong>$1</strong>'))
+  }
+  if(fence)closeCode()
+  return lines.join('\n')
+}
+function chatFeed(data,node){
+  // The first task was stored separately by previous versions of the service.
+  const messages=data.chat??data.events.filter(e=>e.kind==='message'||e.kind==='reply')
+  if(!data.chat&&(data.prompt||data.summary)){
+    messages.unshift({kind:'message',label:data.prompt?'主代理':'任务摘要',text:data.prompt||data.summary})
+  }
+  const older=data.earlier>0?'<button class="more" data-older="1">查看更早的对话</button>':''
+  // A running older MCP process can still return placeholders in events after a UI refresh.
+  const visible=[],hidden=[]
+  for(const e of messages){
+    const legacy=!data.chat&&e.kind==='message'&&['任务指令','收到协作消息'].includes(e.label)
+    if(e.unavailable||!e.text?.trim()||(legacy&&['正文未公开','正文不可见','正文已加密','[已隐藏]'].includes(e.text.trim())))hidden.push(e)
+    else visible.push(e)
+  }
+  const folded=hidden.length?`<details class="chatHidden"><summary>另有 ${hidden.length} 条协作记录</summary>
+    <p>本机记录中没有可读的消息正文，仅显示收发时间和参与者。</p>${hidden.map(e=>
+    `<div>${esc(e.time?new Date(e.time).toLocaleTimeString('zh-CN',{hour12:false}):'')}　${esc(e.label)}</div>`).join('')}</details>`:''
+  const feed=visible.map(e=>{
+    const own=e.kind==='reply'
+    const name=data.chat?e.label:own?node.name:e.label==='用户消息'?'你':e.label
+    const time=e.time?new Date(e.time):null
+    const clock=time?`<time title="${esc(time.toLocaleString('zh-CN'))}">${esc(time.toLocaleTimeString('zh-CN',{hour:'2-digit',minute:'2-digit',hour12:false}))}</time>`:''
+    return `<article class="chatTurn ${own?'reply':'message'}">
+      <div class="author"><strong>${esc(name||(own?node.name:'主代理'))}</strong>${clock}</div>
+      <div class="chatBody" dir="auto">${chatText(e.text||'')}</div>
+    </article>`
+  }).join('')
+  return older+folded+(feed||empty(isActive(node)?'正在等待 '+node.name+' 回复…':'暂无可显示的对话'))
+}
+function toolFeed(data){
+  const feed=data.events.filter(e=>e.kind==='event'||e.kind==='tool').map(e=>{
+    const t=e.time?new Date(e.time).toLocaleTimeString('zh-CN',{hour12:false}):''
+    const head=`<span>${esc(e.label)}</span><small>${esc(t)}</small>`
+    if(e.kind==='tool')return `<details class="op ${esc(e.status)}"><summary>${head}</summary><div class="bodyText">${esc(e.text)}</div></details>`
+    return `<div class="line event">${head}</div>`
+  }).join('')
+  return (data.omitted?empty('已省略较早的 '+data.omitted+' 条记录'):'')+(feed||empty('暂无执行记录'))
+}
+function showActivity(older=false){
   const panel=$('detail'), data=sessions?.detail
   const node=sessions?.nodes.find(n=>n.id===focusedAgent)
   if(!node||!data||data.id!==focusedAgent||sessions.selected!==detailRoot){
     put('detail',empty('当前对话中没有这个子代理。'))
     return
   }
-  const entries=data.events.filter(e=>agentFilter==='all'||
-    (agentFilter==='chat'?['message','reply'].includes(e.kind):['event','tool'].includes(e.kind)))
-  const filters=[['all','全部'],['chat','对话'],['tools','执行记录']].map(([value,name])=>
+  const chatting=agentFilter==='chat'
+  const filters=[['chat','对话'],['tools','执行记录']].map(([value,name])=>
     `<button data-filter="${value}" aria-pressed="${agentFilter===value}">${name}</button>`).join('')
-  const feed=entries.map(e=>{
-    const t=e.time?new Date(e.time).toLocaleTimeString('zh-CN',{hour12:false}):''
-    const head=`<span>${esc(e.label)}</span><small>${esc(t)}</small>`
-    const text=`<div class="bodyText">${esc(e.text)}</div>`
-    if(e.kind==='tool')return `<details class="op ${esc(e.status)}"><summary>${head}</summary>${text}</details>`
-    return `<article class="${esc(e.kind)}"><div class="line">${head}</div>${e.text?text:''}</article>`
-  }).join('')
-  const prompt=data.prompt||data.summary||'日志中没有可显示的任务原文。'
-  const html=`<div class="agentState"><span class="status ${esc(node.status)}">${esc(statusLabel(node))}</span>
-    <small>${esc(node.activity)} · ${fmt(node.tokens)} tokens</small></div>
-    <div class="agentMeta"><span>${esc(node.model||'未记录模型')}</span><small data-clock="${esc(node.id)}"></small></div>
+  const html=`<div class="agentView"><div class="agentToolbar">
+    <div class="agentState"><span class="status ${esc(node.status)}" title="${esc(node.activity)}">${esc(statusLabel(node))}</span>
+      <small data-clock="${esc(node.id)}"></small><span class="agentModel">${esc(node.model)}</span>
+      <small>${fmt(node.tokens)} tokens</small></div>
+    <div class="filters">${filters}</div></div>
+    <div class="agentFeed">${chatting?chatFeed(data,node):toolFeed(data)}</div>
     <div class="actionRow"><button data-order="message">发消息</button><button data-order="follow">追加任务</button>${isActive(node)?'<button data-order="stop">请求停止</button>':''}${window.sidebarFeatures?.canFold(node)?`<button data-fold-agent="${esc(node.id)}">收起</button>`:''}</div>
-    <article class="assignment"><strong>${data.prompt?'任务原文':data.summary?'任务摘要':'任务'}</strong>
-    <div class="bodyText">${esc(prompt)}</div></article>
-    <div class="filters">${filters}</div>
-    ${data.omitted?empty('已省略较早的 '+data.omitted+' 条记录'):''}
-    ${feed||empty('暂无可显示的记录')}`
+    </div>`
   if(panel._html===html)return
-  const follow=panel._html && panel.scrollHeight-panel.scrollTop-panel.clientHeight<40
+  const changed=!panel.querySelector(`[data-filter="${agentFilter}"][aria-pressed="true"]`)
+  const height=panel.scrollHeight
   const scroll=panel.scrollTop
+  const follow=changed?chatting:height-scroll-panel.clientHeight<32
   const expanded=new Set(Array.from(panel.querySelectorAll('details[open]'),d=>d.textContent))
   put('detail',html)
   for(const op of panel.querySelectorAll('details'))op.open=expanded.has(op.textContent)
-  panel.scrollTop=follow?panel.scrollHeight:scroll
+  if(older)panel.scrollTop=scroll+panel.scrollHeight-height
+  else panel.scrollTop=follow?panel.scrollHeight:changed?0:scroll
 }
 $('refresh').innerHTML=icon('refresh',17)
 $('repoIcon').innerHTML=icon('files')
@@ -368,7 +456,8 @@ document.addEventListener('click',event=>{
   if(!d)return
   if(d.tab)switchTab(d.tab)
   if(d.agent)agentInfo(d.agent)
-  if(d.filter){agentFilter=d.filter;showActivity();$('detail').scrollTop=0}
+  if(d.older)earlierChat(event.target.closest('button'))
+  if(d.filter){agentFilter=d.filter;showActivity()}
   if(d.diff)preview('diff',d.diff)
   if(d.file)preview('file',d.file)
   if(d.expand==='history'){

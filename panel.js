@@ -15,7 +15,7 @@
   function rpcError(error){
     const reason=String(error.message||'')
     if(/denied|forbidden|not allowed|permission|unauthori[zs]ed|cancelled|canceled|拒绝|权限|取消/i.test(reason))
-      return Error('客户端未允许本次请求，请检查 MCP 权限。')
+      return Object.assign(Error('客户端未允许本次请求，请检查 MCP 权限。'),{notSent:true})
     if(/transport closed|connection (?:closed|lost|reset)|disconnected|timed? ?out|not (?:yet )?ready|server (?:starting|restarting)|连接已断开/i.test(reason))
       return connectionError()
     if(/unknown MCP server/i.test(reason))return Error('未找到 better_sidebar，请在 Codex 的 MCP 设置中检查是否已启用。')
@@ -47,7 +47,7 @@
   let handshake=window.sidebarSequence?Promise.resolve():null
   function ready(){
     if(!handshake)handshake=rpc('ui/initialize',{
-      appInfo:{name:'Better Sidebar',version:'2.1.0'},
+      appInfo:{name:'Better Sidebar',version:'2.2.0'},
       appCapabilities:{},protocolVersion:'2026-01-26'
     }).then(()=>{
       post({method:'ui/notifications/initialized'})
@@ -118,9 +118,9 @@
     return apply
   }
   window.sidebarPanel={tab,checkView,async message(text){
-    await ready()
+    try{await ready()}catch(error){throw Object.assign(error,{notSent:true})}
     const result=await rpc('ui/message',{role:'user',content:[{type:'text',text}]})
-    if(result?.isError)throw Error('客户端未接受请求')
+    if(result?.isError)throw Object.assign(Error('客户端未接受请求'),{notSent:true})
   },async operate(args){
     await ready()
     let result
@@ -132,10 +132,10 @@
     const data=(result?._meta?.sidebar||result?.structuredContent?.sidebar)?.value
     if(!data||result.isError)throw Error('Git 操作未确认，请检查服务和仓库状态。')
     return data
-  },async read(kind,id,path){
+  },async read(kind,id,path,before){
     // Always request a fresh host-scoped result for this iframe. No persisted ID.
     if(kind==='sessions'){
-      const result=await readTool(path?{kind,agent:path}:{kind})
+      const result=await readTool(path?{kind,agent:path,...(before?{before}:{})}:{kind})
       const payload=result?._meta?.sidebar||result?.structuredContent?.sidebar
       const value=payload?.value
       if(result?.isError)throw Error('子代理工具读取失败，请重试。')

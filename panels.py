@@ -13,7 +13,7 @@ from gitops import operate
 ROOT = Path(__file__).resolve().parent
 WORKSPACE = ROOT.parent
 MIME = "text/html;profile=mcp-app"
-VERSION = "2.1.0"
+VERSION = "2.2.0"
 VIEWS = {
     "show_agents": ("子代理", "agents", ("sessions",), "查看本地工作区的子代理分工和状态"),
     "show_git": ("Git", "git", ("git", "diff"), "查看本地 Git 变更、差异与提交图"),
@@ -45,7 +45,7 @@ def icon(name):
 
 def descriptor(name):
     title, _, kinds, description = VIEWS[name]
-    fields = ({"agent": {"type": "string"}} if name == "show_agents"
+    fields = ({"agent": {"type": "string"}, "before": {"type": "integer", "minimum": 1}} if name == "show_agents"
               else {"id": {"type": "string"}, "path": {"type": "string"}})
     return {
         "name": name, "title": title, "description": description,
@@ -113,7 +113,10 @@ def call(name, args, meta=None):
         agent = args.get("agent", "")
         if not isinstance(agent, str) or len(agent) > 128:
             raise ValueError
-        data = get_thread((meta or {}).get("threadId"), agent)
+        before = args.get("before")
+        if before is not None and (type(before) is not int or before < 1 or not agent):
+            raise ValueError
+        data = get_thread((meta or {}).get("threadId"), agent, **({"before": before} if before else {}))
         if "kind" not in args:
             # Old embedded cards know only five labels. Keep their dots readable.
             for node in data["nodes"]:
