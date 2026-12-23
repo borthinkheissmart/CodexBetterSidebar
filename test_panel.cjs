@@ -122,7 +122,10 @@ function panelFixture(width=295,maxMapHeight=Infinity){
     $,window:{},sessions:null,focusedAgent:'',nativePanel:true,fmt:String,
     put:(id,html)=>{$(id).html=html},render(){},getComputedStyle:()=>({fontFamily:'sans-serif'}),
     document:{scrollingElement:page,addEventListener(){},querySelectorAll:()=>[],createElement:$},
-    setInterval(){},ResizeObserver:class{observe(){}}
+    setInterval(){},ResizeObserver:class{
+      constructor(callback){this.callback=callback}
+      observe(target){target.notifyResize=this.callback}
+    }
   }
   const app=fs.readFileSync(path.join(__dirname,'app.js'),'utf8')
   vm.runInNewContext(app.slice(app.indexOf('const esc='),app.indexOf('const access='))+
@@ -151,7 +154,12 @@ function panelFixture(width=295,maxMapHeight=Infinity){
     draw(visible)
     return Array.from(visible,n=>n.id)
   }
-  return {$,display,page,wheel,showTree:context.showTree,context}
+  function resize(w,h){
+    map.clientWidth=w
+    maxMapHeight=h
+    map.notifyResize()
+  }
+  return {$,display,page,wheel,showTree:context.showTree,context,resize}
 }
 const agent=(id,parent='',status='done',updated=1)=>({id,parent,status,updated,task:id,name:id,brief:id})
 
@@ -567,7 +575,7 @@ test('zoomed graph keeps wheel events inside both boundaries and over controls',
   assert.equal(wheel({deltaY:100},$('foldBar')).defaultPrevented,undefined)
 })
 
-test('only settled agents fold, keeping live, errored and waiting branches visible',()=>{
+test('default grouping only folds settled agents, keeping live, errored and waiting branches visible',()=>{
   const {display,$}=panelFixture()
   const nodes=[agent('r'),agent('a','r'),agent('b','a','waiting'),agent('c','r','error'),
     agent('d','r','running'),agent('e','r','stopped'),agent('f','r','input')]
@@ -685,6 +693,64 @@ test('top-down layout wraps siblings and reserves room for nested descendants',(
   }
 })
 
+function assertCardsInView(map,nodes){
+  const [left,top,width,height]=map.viewBox.split(/\s+/).map(Number)
+  assert.ok([left,top,width,height].every(Number.isFinite)&&width>0&&height>0)
+  const cards=Array.from(map.html.matchAll(/<g [^>]*translate\(([-.\d]+)[ ,]+([-.\d]+)\)[^>]*data-node="([^"]+)"[^>]*>[\s\S]*?<rect ([^>]+)>/g))
+  assert.deepEqual(cards.map(m=>m[3]).sort(),nodes.map(n=>n.id).sort())
+  for(const [,tx,ty,id,rect] of cards){
+    const attrs=Object.fromEntries(Array.from(rect.matchAll(/(\w+)="([^"]+)"/g),([,k,v])=>[k,Number(v)]))
+    const x=+tx+(attrs.x??0),y=+ty+(attrs.y??0)
+    assert.ok(attrs.width>0&&attrs.height>0)
+    assert.ok(x>=left&&y>=top&&x+attrs.width<=left+width&&y+attrs.height<=top+height,
+      id+' bounds '+[x,y,x+attrs.width,y+attrs.height]+' outside viewBox '+map.viewBox)
+  }
+}
+
+for(const [width,height,count,nested] of [[288,410,5],[288,410,9],[288,410,10],[230,280,10],[288,320,9,true]]){
+  test('fit shows all '+count+' active agents at '+width+'x'+height+(nested?' across multiple levels':''),()=>{
+    const {display,$,wheel,showTree}=panelFixture(width,height)
+    const nodes=[agent('root','','running')]
+    for(let i=1;i<=count;i++){
+      const parent=nested&&i>2?'child'+Math.floor(i/2):'root'
+      nodes.push(agent('child'+i,parent,'running'))
+    }
+    display(nodes)
+    wheel({clientX:90,clientY:180,deltaY:-120})
+    wheel({shiftKey:true,deltaY:120})
+    $('fitMap').onclick()
+    assertCardsInView($('map'),nodes)
+    showTree()
+    assertCardsInView($('map'),nodes)
+  })
+}
+
+test('fit follows height changes and new rows, then respects manual zoom on data refresh',()=>{
+  const {display,$,showTree,resize}=panelFixture(288,410)
+  const nodes=[agent('root','','running'),...Array.from({length:8},(_,i)=>agent('child'+i,'root','running'))]
+  const map=$('map')
+  display(nodes)
+  $('fitMap').onclick()
+  resize(288,230)
+  assertCardsInView(map,nodes)
+  nodes.push(agent('new','root','running'))
+  showTree()
+  assertCardsInView(map,nodes)
+  resize(230,160)
+  assertCardsInView(map,nodes)
+  const fitted=map.viewBox
+  $('zoomOut').onclick()
+  assertCardsInView(map,nodes)
+  $('zoomIn').onclick()
+  const manual=map.viewBox
+  assert.notEqual(manual,fitted)
+  nodes[2].status='tool'
+  showTree()
+  assert.equal(map.viewBox,manual)
+  $('fitMap').onclick()
+  assertCardsInView(map,nodes)
+})
+
 test('status labels stay readable for old and unexpected states',()=>{
   const app=fs.readFileSync(path.join(__dirname,'app.js'),'utf8')
   const label=vm.runInNewContext(app.slice(app.indexOf('const labels='),app.indexOf('const isActive='))+'\nstatusLabel')
@@ -719,6 +785,49 @@ test('automatic folding can be preset, follows a thread across reloads and resto
   assert.deepEqual(display(nodes),['r','a','b'])
   assert.equal($('foldDone').disabled,false)
   assert.equal(saved.size,0)
+})
+
+test('auto-fold hides stale agents without marking them done and restores only the agent that resumes',()=>{
+  const {$,display,showTree}=panelFixture()
+  const nodes=[agent('r','','tool'),agent('research','r','stale'),agent('reserve','r','stale'),
+    ...Array.from({length:12},(_,i)=>agent('past'+i,'r'))]
+  display(nodes)
+  $('foldDone').onclick()
+  assert.equal($('shownAgents').textContent,'已显示 2 / 14')
+  $('autoFold').onclick()
+  assert.equal($('agentCount').textContent,'活跃 0')
+  assert.equal($('shownAgents').textContent,'已显示 0 / 14')
+  assert.equal($('foldCount').textContent,'已收起 · 14')
+  assert.equal($('foldRows').html.match(/久未更新/g).length,2)
+  assert.doesNotMatch($('map').html+$('tree').html,/research|reserve/)
+  nodes[1].status='editing'
+  showTree()
+  assert.equal($('agentCount').textContent,'活跃 1')
+  assert.equal($('shownAgents').textContent,'已显示 1 / 14')
+  assert.match($('map').html,/data-node="research"/)
+  assert.match($('tree').html,/data-agent="research"/)
+  assert.doesNotMatch($('foldRows').html,/research/)
+  assert.match($('foldRows').html,/reserve · reserve · 久未更新/)
+  $('autoFold').onclick()
+  assert.deepEqual(display(nodes),['r','research','reserve'])
+})
+
+test('stale ancestors stay with visible descendants and manual restores last for one turn',()=>{
+  const {$,display,context}=panelFixture()
+  const nodes=[agent('r','','stale'),agent('p','r','stale'),{...agent('a','p','stale'),started:1}]
+  display(nodes)
+  $('autoFold').onclick()
+  assert.deepEqual(display(nodes),['r'])
+  $('foldRows').onclick({target:{closest:()=>({dataset:{showAgent:'a'}})}})
+  assert.deepEqual(display(nodes),['r','p','a'])
+  assert.ok(context.window.sidebarFeatures.canFold(nodes[2]))
+  assert.equal($('foldDone').disabled,true)
+  nodes[2].started=2
+  assert.deepEqual(display(nodes),['r'])
+  for(const status of ['running','input','waiting','error','pending','unavailable']){
+    nodes[2].status=status
+    assert.deepEqual(display(nodes),['r','p','a'])
+  }
 })
 
 test('auto-fold keeps active branches, respects manual restores and works when storage is blocked',()=>{

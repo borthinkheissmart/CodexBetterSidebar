@@ -1,7 +1,7 @@
 'use strict'
 ;(()=>{
   const svg=$('map'),box=$('actionBox'),content=$('actionContent'),note=$('actionNote')
-  let graph=true,root='',scale=1,ox=0,oy=0,width=1,height=1,active=null,lastNodes=[]
+  let graph=true,root='',scale=1,ox=0,oy=0,height=1,active=null,lastNodes=[]
   const moved=new Map()
   // Keep preferences local to this panel and thread. A parent stays visible
   // while any descendant needs attention or has been explicitly restored.
@@ -27,6 +27,8 @@
   }
   const autoFold=id=>readOption('autoFold',id)==='1'
   const settled=n=>n.status==='done'||n.status==='stopped'
+  // Stale agents can resume. Only auto-fold opts them into the drawer.
+  const foldable=(n,automatic)=>settled(n)||(automatic&&n.status==='stale')
   const recent=n=>n.completed||n.updated||0
   function groupAgents(nodes,prefs,automatic){
     const byId=new Map(nodes.map(n=>[n.id,n]))
@@ -37,25 +39,25 @@
         n=byId.get(n.parent)
       }
     }
-    const ended=[]
+    const candidates=[]
     for(const n of nodes){
       const option=prefs.get(n.id)
-      if(!n.parent||!settled(n)){
+      if(!n.parent||!foldable(n,automatic)){
         prefs.delete(n.id)
         show(n)
         continue
       }
       if(option && option.started!==n.started)prefs.delete(n.id)
-      ended.push(n)
+      candidates.push(n)
     }
-    ended.sort((a,b)=>recent(b)-recent(a))
-    for(const n of ended){
+    candidates.sort((a,b)=>recent(b)-recent(a))
+    for(const n of candidates){
       if(automatic||shown.size>=4)break
       if(!prefs.get(n.id)?.hide)show(n)
     }
     // Manual restores add to the default view, never displace another card.
-    for(const n of ended)if(prefs.get(n.id)?.show)show(n)
-    return {visible:nodes.filter(n=>shown.has(n.id)),hidden:ended.filter(n=>!shown.has(n.id))}
+    for(const n of candidates)if(prefs.get(n.id)?.show)show(n)
+    return {visible:nodes.filter(n=>shown.has(n.id)),hidden:candidates.filter(n=>!shown.has(n.id))}
   }
   function project(nodes){
     const id=nodes[0]?.id
@@ -74,7 +76,7 @@
     $('foldBar').hidden=false
     $('foldDone').disabled=!visible.some(n=>n.parent&&settled(n)&&!parents.has(n.id))
     $('autoFold').setAttribute('aria-pressed',String(automatic))
-    $('autoFold').title=automatic?'当前对话已开启自动收起，点击恢复默认显示':'在当前对话自动收起已结束的子代理'
+    $('autoFold').title=automatic?'已开启自动收起，子代理恢复活动时会自动放回':'自动收起本对话中已结束或久未更新的子代理'
     $('shownAgents').textContent='已显示 '+(visible.length-1)+' / '+(nodes.length-1)
     $('shownAgents').title='当前显示的子代理数 / 该对话累计子代理数（含已结束，不含主代理）'
     drawer.hidden=!hidden.length
@@ -117,7 +119,7 @@
     showTree()
   }
   function canFold(n){
-    return n.parent&&settled(n)&&lastNodes.some(v=>v.id===n.id)&&!lastNodes.some(v=>v.parent===n.id)
+    return n.parent&&foldable(n,autoFold(root))&&lastNodes.some(v=>v.id===n.id)&&!lastNodes.some(v=>v.parent===n.id)
   }
   function foldOne(id){
     const node=sessions?.nodes.find(n=>n.id===id)
@@ -179,28 +181,45 @@
   function frame(){
     svg.setAttribute('viewBox',`${ox} ${oy} ${svg.clientWidth/scale} ${svg.clientHeight/scale}`)
   }
-  let autoSize=true,lastWidth=0
+  let autoSize=true,fitAll=false,lastWidth=0,lastHeight=0,minScale=.32
+  const regular={root:86,child:110,gap:28,statusY:20,taskY:41,briefY:58,font:11}
+  const compact={root:44,child:80,gap:14,statusY:15,taskY:31,briefY:45,font:12}
+  let sizes=regular
+  const widthScale=layout=>Math.min(1.28,svg.clientWidth/layout.width)
   function fit(){
     if(!svg.clientWidth||!lastNodes.length)return
     autoSize=true
     moved.clear()
-    paint()
+    sizes=regular
+    let layout=verticalLayout(lastNodes,svg.clientWidth)
+    // Size for readability first, then measure the actual CSS-capped viewport.
+    svg.style.height=Math.ceil(layout.height*widthScale(layout))+'px'
     lastWidth=svg.clientWidth
-    scale=Math.min(1.28,svg.clientWidth/width)
-    svg.style.height=Math.ceil(height*scale)+'px'
-    ox=(width-svg.clientWidth/scale)/2
-    oy=0
+    lastHeight=svg.clientHeight
+    if(!lastHeight)return
+    if(fitAll&&lastHeight/layout.height<Math.min(.8,widthScale(layout))){
+      sizes=compact
+      layout=verticalLayout(lastNodes,lastWidth)
+    }
+    scale=fitAll?Math.min(widthScale(layout),lastHeight/layout.height):widthScale(layout)
+    minScale=Math.min(.32,scale)
+    ox=(layout.width-lastWidth/scale)/2
+    // Leave a fractional pixel of height rounding at the bottom. A negative
+    // offset of even half a pixel would start panning outside the top edge.
+    const spare=lastHeight-layout.height*scale
+    oy=fitAll&&spare>1?-spare/(2*scale):0
+    paint(layout)
     frame()
   }
   function zoom(factor,x=svg.clientWidth/2,y=svg.clientHeight/2){
     autoSize=false
-    const next=Math.max(.32,Math.min(3.5,scale*factor))
+    const next=Math.max(minScale,Math.min(3.5,scale*factor))
     ox+=x*(1/scale-1/next)
     oy+=y*(1/scale-1/next)
     scale=next
     frame()
   }
-  const cardHeight=id=>id===root?86:110
+  const cardHeight=id=>id===root?sizes.root:sizes.child
   function verticalLayout(nodes,available){
     const kids=new Map(),coords=new Map()
     for(const n of nodes){
@@ -209,32 +228,33 @@
     }
     // A central spine feeds pairs of siblings. For a narrow panel or a tree
     // branching at several levels, use indented lanes instead of shrinking text.
-    const paired=available>=270&&nodes.filter(n=>kids.get(n.id)?.length>1).length===1
+    const paired=(available>=270||sizes===compact)&&nodes.filter(n=>kids.get(n.id)?.length>1).length===1
     let right=0
     function place(n,x,y,rail=null){
       const children=kids.get(n.id)||[]
       coords.set(n.id,{x,y,rail})
       right=Math.max(right,x+146)
       let bottom=y+cardHeight(n.id)
-      if(children.length===1)return place(children[0],x,bottom+24)
+      if(children.length===1)return place(children[0],x,bottom+Math.min(24,sizes.gap))
       if(paired){
         for(let i=0;i<children.length;i+=2){
-          const top=bottom+28
+          const top=bottom+sizes.gap
           if(!children[i+1])bottom=place(children[i],x,top)
           else bottom=Math.max(place(children[i],x-80,top),place(children[i+1],x+80,top))
         }
       }else{
-        for(const child of children)bottom=place(child,x+20,bottom+20,x+6)
+        for(const child of children)bottom=place(child,x+20,bottom+Math.min(20,sizes.gap),x+6)
       }
       return bottom
     }
     const bottom=place(nodes[0],paired?88:8,12)
     return {coords,width:right,height:bottom+12}
   }
-  function paint(){
+  function paint(layout){
     if(active||!graph||!lastNodes.length)return
-    const layout=verticalLayout(lastNodes,svg.clientWidth)
-    width=layout.width
+    layout??=verticalLayout(lastNodes,svg.clientWidth)
+    const dense=sizes===compact
+    const {statusY,taskY,briefY,font}=sizes
     height=layout.height
     const coords=layout.coords
     for(const [id,pos] of moved)coords.set(id,pos)
@@ -249,7 +269,7 @@
           ?`M${from} ${base} C${from} ${(base+y)/2} ${to} ${(base+y)/2} ${to} ${y}`
           :pos.rail!=null?`M${p.x+12} ${base} Q${pos.rail} ${base} ${pos.rail} ${base+8} V${y+cardHeight(n.id)/2-8} q0 8 8 8 H${x}`
           :from===to?`M${from} ${base} V${y}`
-          :`M${from} ${base} V${y-14} H${to} V${y}`
+          :`M${from} ${base} V${y-sizes.gap/2} H${to} V${y}`
         links.push(`<path d="${route}" stroke="${color}" stroke-opacity=".6" fill="none" stroke-width="1.6" stroke-linejoin="round"/>`)
       }
       const task=p?n.task||'子任务':'主代理'
@@ -257,19 +277,21 @@
       const status=statusLabel(n)
       const info=p?describeTask(n):{extra:n.activity!==status&&n.activity}
       const brief=p?(info.brief||missingBrief(n)):''
-      const rows=brief?wrapLabel(brief,2,11,400):[]
+      const rows=brief?wrapLabel(brief,2,font,400):[]
+      const nameX=p?(dense?10:26):(dense?87:10)
+      const nameY=p?sizes.child-(dense?6:10):(dense?35:75)
       const title=[status,task,brief,agent,info.source,info.extra].filter(Boolean).join(' · ')
       cards.push(`<g transform="translate(${x} ${y})" role="button" tabindex="0" data-node="${esc(n.id)}" aria-label="${esc(title)}">
         <title>${esc(title)}</title>
         <rect width="138" height="${cardHeight(n.id)}" rx="10" fill="${p?'#25292f':'#203530'}" stroke="${p?'#434a54':'#3a7864'}"/>
-        <circle cx="13" cy="16" r="3.5" fill="${color}"/>
-        <text x="23" y="20" fill="${color}" font-size="11">${esc(status)}</text>
-        <text x="128" y="20" text-anchor="end" fill="#acb5c0" font-size="10.5" data-clock="${esc(n.id)}"></text>
-        <text data-field="task" x="10" y="${p?41:48}" font-weight="600" fill="#f3f6f9" font-size="12">${esc(wrapLabel(task,1,12,600)[0])}</text>
-        ${rows.map((line,i)=>`<text data-field="brief" x="10" y="${58+i*15}" fill="#c7cfd9" font-size="11">${esc(line)}</text>`).join('')}
-        ${p?`<path d="M10 82H128" stroke="#3b424b"/>
+        <circle cx="13" cy="${statusY-4}" r="3.5" fill="${color}"/>
+        <text x="23" y="${statusY}" fill="${color}" font-size="${font}">${esc(status)}</text>
+        <text x="128" y="${statusY}" text-anchor="end" fill="#acb5c0" font-size="10.5" data-clock="${esc(n.id)}"></text>
+        <text data-field="task" x="10" y="${p?taskY:dense?35:48}" font-weight="600" fill="#f3f6f9" font-size="${font+1}">${esc(wrapLabel(task,1,font+1,600)[0])}</text>
+        ${rows.map((line,i)=>`<text data-field="brief" x="10" y="${briefY+i*(dense?14:15)}" fill="#c7cfd9" font-size="${font}">${esc(line)}</text>`).join('')}
+        ${p&&!dense?`<path d="M10 82H128" stroke="#3b424b"/>
         <path d="M18 93a2.5 2.5 0 1 1-5 0 2.5 2.5 0 1 1 5 0M11 101c0-5 9-5 9 0" stroke="#adb7c4" stroke-width="1.2" stroke-linecap="round" fill="none"/>`:''}
-        <text data-field="agent" x="${p?26:10}" y="${p?100:75}" fill="#adb7c4" font-size="11">${esc(wrapLabel(agent,1,11,400,p?102:118)[0])}</text>
+        <text data-field="agent" x="${nameX}" y="${nameY}" fill="#adb7c4" font-size="11">${esc(wrapLabel(agent,1,11,400,128-nameX)[0])}</text>
       </g>`)
     }
     put('map',links.join('')+cards.join(''))
@@ -281,6 +303,7 @@
     const id=nodes[0]?.id||''
     if(root!==id){
       root=id
+      fitAll=false
       moved.clear()
       active=null
       signature=''
@@ -294,7 +317,7 @@
     $('mapView').setAttribute('aria-pressed',String(graph))
     $('listView').setAttribute('aria-pressed',String(!graph))
     if(graph&&id){
-      const next=nodes.map(n=>n.id).join()
+      const next=nodes.map(n=>n.id+':'+n.parent).join()
       if(signature!==next){signature=next;fit()}
       else paint()
     }
@@ -302,12 +325,12 @@
   }
   $('mapView').onclick=()=>{graph=true;draw(lastNodes)}
   $('listView').onclick=()=>{graph=false;draw(lastNodes)}
-  $('fitMap').onclick=fit
+  $('fitMap').onclick=()=>{fitAll=true;fit()}
   $('zoomIn').onclick=()=>zoom(1.2)
   $('zoomOut').onclick=()=>zoom(1/1.2)
   const resizer=new ResizeObserver(()=>{
-    if(!graph||!svg.clientWidth||!lastNodes.length)return
-    if(lastWidth!==svg.clientWidth&&autoSize)fit()
+    if(!graph||!svg.clientWidth||!svg.clientHeight||!lastNodes.length)return
+    if(autoSize&&(lastWidth!==svg.clientWidth||lastHeight!==svg.clientHeight))fit()
     else frame()
   })
   resizer.observe(svg)
