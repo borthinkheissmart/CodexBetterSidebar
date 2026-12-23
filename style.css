@@ -40,6 +40,33 @@ h2,h3{margin:0;font-size:14px;font-weight:600}
 h3{font-size:13px;margin:18px 0 9px;color:#c8cbd0}
 .count{background:#303236;color:#cacbd0;padding:0 6px;border-radius:6px;font-variant-numeric:tabular-nums}
 .count:empty{display:none}
+.agentHeading{flex-wrap:wrap;justify-content:space-between;gap:7px}
+.agentHeading h2{white-space:nowrap}
+#agentCount{padding:1px 7px;border-radius:10px}
+#agentCount[data-active=true]{background:#203832;color:var(--mint)}
+#agentLimit{margin-left:auto;max-width:100%;gap:5px;border:1px solid #41444b;background:var(--panel);padding:5px 7px 5px 9px;color:#d6d8df;font-size:12px;line-height:16px;font-variant-numeric:tabular-nums}
+#limitLabel{overflow-wrap:anywhere}
+#agentLimit svg{color:var(--dim)}
+#agentLimit:hover{color:var(--mint);border-color:#477669}
+.agentMeta{min-width:0;margin-left:auto}
+body[data-panel] .agentMeta{flex:1 0 100%;color:var(--dim)}
+.agentMeta:has(#boundTitle[hidden] + #usage:empty){display:none}
+#boundTitle{flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+#usage{margin-left:auto;font-variant-numeric:tabular-nums}
+.limitStep{display:grid;grid-template-columns:36px 1fr 36px;gap:8px;align-items:center;margin:12px 0}
+.limitStep button{justify-content:center;height:36px;background:#303236;font-size:18px}
+.limitStep input{margin:0;text-align:center;font-size:16px;font-variant-numeric:tabular-nums;appearance:textfield}
+.limitStep input::-webkit-inner-spin-button{appearance:none}
+#actionBox button:disabled{opacity:.45;cursor:default}
+#limitDefault{color:var(--mint);margin-bottom:12px;font-size:12px}
+#limitRange{text-align:right}
+#limitNotice{display:block;color:#f3cc91;margin-top:9px;line-height:1.55}
+.limitTabs{display:flex;gap:3px;padding:3px;background:var(--bg);border-radius:9px;margin-bottom:14px}
+.limitTabs button{flex:1;color:var(--dim);justify-content:center;padding:5px}
+.limitTabs [aria-pressed=true]{background:#303236;color:#fff}
+.rememberLimit{display:flex;align-items:center;gap:7px;margin-bottom:7px}
+.rememberLimit input{appearance:auto;accent-color:var(--mint);width:15px;height:15px;margin:0;padding:0;flex:none}
+#limitHelp{display:block;line-height:1.55}
 .picker,input{background:var(--panel);border:1px solid var(--border);border-radius:8px;position:relative;margin:11px 0;width:100%;height:35px}
 .picker i,.picker b{position:absolute;pointer-events:none;color:var(--dim);left:10px}
 .picker b{left:auto;right:11px;top:2px;font-size:17px}
@@ -93,8 +120,12 @@ pre .minus{background:#432327}
 summary{padding:5px;color:#c6cbd3;overflow-wrap:anywhere}
 details>div{padding-left:11px;border-left:1px solid var(--border);margin-left:10px}
 @media(max-width:335px){main{padding:0 9px}nav button{gap:4px;font-size:12px}nav{padding:0 5px}.children{padding-left:12px;margin-left:16px}.row{gap:6px}.bar{padding-inline:10px}}
+@media(max-width:275px){
+  .agentHeading,.agentHeading>.line{gap:4px}
+  #agentLimit{gap:2px;padding-inline:6px 4px;font-size:11.5px}
+  #agentCount{padding-inline:5px}
+}
 @media(max-width:260px){nav svg,#live,.commit>.hash{display:none}}
-#boundTitle{margin:10px 0 4px;color:var(--dim);overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 body[data-panel] #agents .picker{display:none}
 dialog.activity{margin:auto;padding:0;width:100%;height:100%;max-width:100%;max-height:100%;background:var(--bg);border:0;border-radius:0}
 dialog.activity[open]{display:flex;flex-direction:column}
@@ -153,8 +184,14 @@ body[data-panel] #map{max-height:max(160px,100dvh - 260px)}
 .mapBtns button{min-width:32px}
 .mapHint{display:block;text-align:center;padding:0 4px 9px;font-size:11px;white-space:normal}
 #foldBar,.foldItem,.foldActions{display:flex;align-items:center;gap:7px}
-#foldBar{justify-content:space-between;padding:7px 2px 0}
+#foldBar{flex-wrap:wrap;gap:3px;padding:7px 2px 0}
+.foldControls{display:flex;align-items:center;gap:3px;margin-left:auto}
 #foldBar button,.foldActions button{color:var(--mint);padding:5px 6px;font-size:12px;white-space:nowrap}
+#foldDone:disabled{color:var(--dim);opacity:.6;cursor:default;background:none}
+#foldBar #autoFold{gap:5px;color:var(--dim);border:1px solid var(--border);padding:4px 6px}
+#autoFold::before{content:"";width:18px;height:10px;border-radius:6px;background:radial-gradient(circle at 5px 50%,#d6d8df 3px,transparent 3.5px),#52555b}
+#foldBar #autoFold[aria-pressed=true]{color:var(--mint);background:#203832;border-color:#31574e}
+#autoFold[aria-pressed=true]::before{background:radial-gradient(circle at 13px 50%,#142e27 3px,transparent 3.5px),var(--mint)}
 #foldedAgents{margin-top:9px;background:#1e2023;border-radius:10px;border:1px solid var(--border)}
 #foldedAgents summary{padding:10px 12px;color:#c5d4e7;font-size:12px}
 #foldPreview{display:-webkit-box;-webkit-box-orient:vertical;-webkit-line-clamp:2;overflow:hidden;margin-top:4px;color:#adb3bd;line-height:1.6}

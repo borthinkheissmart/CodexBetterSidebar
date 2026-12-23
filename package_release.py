@@ -8,7 +8,7 @@ ROOT = Path(__file__).resolve().parent
 FILES = (
     "LICENSE", "README.md", "功能清单.md", "Install.cmd", "install.py",
     "Start.cmd", "CopyLink.cmd", "Stop.cmd", "panels.py", "server.py",
-    "activity.py", "sessions.py", "files.py", "gitdata.py", "gitops.py",
+    "activity.py", "sessions.py", "files.py", "gitdata.py", "gitops.py", "agent_limit.py", "delegation.py",
     "icon.svg", "index.html", "style.css", "app.js", "panel.js", "features.js",
 )
 

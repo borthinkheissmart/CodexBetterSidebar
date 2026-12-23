@@ -6,6 +6,7 @@ import json
 from pathlib import Path
 import sys
 
+from agent_limit import MAX_AGENTS, MAX_VALUE, read_settings, save_settings
 from gitdata import get_git, get_diff
 from sessions import get_thread
 from gitops import operate
@@ -13,7 +14,7 @@ from gitops import operate
 ROOT = Path(__file__).resolve().parent
 WORKSPACE = ROOT.parent
 MIME = "text/html;profile=mcp-app"
-VERSION = "2.2.2"
+VERSION = "2.3.0"
 VIEWS = {
     "show_agents": ("子代理", "agents", ("sessions",), "查看本地工作区的子代理分工和状态"),
     "show_git": ("Git", "git", ("git", "diff"), "查看本地 Git 变更、差异与提交图"),
@@ -74,6 +75,26 @@ def write_descriptor():
                      "openai/widgetAccessible":True}}
 
 
+def limit_descriptor():
+    number = {"type": ["integer", "null"], "minimum": 1, "maximum": MAX_VALUE}
+    quantity = {"type": "integer", "minimum": 1, "maximum": MAX_AGENTS}
+    return {"name": "set_agent_limit", "title": "保存子代理全局默认数量",
+            "description": "保存用户选择的默认数量和可选分工偏好。并发上限固定为 10。",
+            "annotations": {"readOnlyHint": False, "destructiveHint": True,
+                            "openWorldHint": False, "idempotentHint": False},
+            "inputSchema": {"type": "object", "additionalProperties": False,
+                            "required": ["value", "expected", "default", "expectedDefault"],
+                            "properties": {"value": {"type":"integer","enum":[MAX_AGENTS]}, "expected": number,
+                                           "default": quantity, "expectedDefault": quantity,
+                                           "remember": {"type": "boolean"},
+                                           "preference": {"type": "object", "additionalProperties": False,
+                                                          "required": ["file", "value"],
+                                                          "properties": {"file": {"type": "string", "enum": [
+                                                              "AGENTS.md", "AGENTS.override.md"]}, "value": number}}}},
+            "_meta": {"ui": {"visibility": ["app"]}, "openai/visibility": "private",
+                      "openai/widgetAccessible": True}}
+
+
 def resource(name):
     def read(filename):
         return (ROOT / filename).read_text(encoding="utf-8")
@@ -91,6 +112,9 @@ def resource(name):
 
 
 def call(name, args, meta=None):
+    if name == "set_agent_limit":
+        return {"content": [{"type": "text", "text": "子代理上限"}],
+                "_meta": {"sidebar": {"value": save_settings(args)}}}
     if name == "git_action":
         try:
             data = operate(WORKSPACE,args,(meta or {}).get("threadId"))
@@ -117,6 +141,8 @@ def call(name, args, meta=None):
         if before is not None and (type(before) is not int or before < 1 or not agent):
             raise ValueError
         data = get_thread((meta or {}).get("threadId"), agent, **({"before": before} if before else {}))
+        if not before:
+            data["agentLimit"] = read_settings()
         if "kind" not in args:
             # Old embedded cards know only five labels. Keep their dots readable.
             for node in data["nodes"]:
@@ -143,7 +169,7 @@ def dispatch(method, params):
     if method == "ping":
         return {}
     if method == "tools/list":
-        return {"tools": [descriptor(name) for name in VIEWS]+[write_descriptor()]}
+        return {"tools": [descriptor(name) for name in VIEWS]+[write_descriptor(), limit_descriptor()]}
     if method == "resources/list":
         return {"resources": [{"uri": uri(name), "name": values[0], "mimeType": MIME}
                               for name, values in VIEWS.items()]}

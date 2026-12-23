@@ -26,7 +26,7 @@
       const id=++sequence
       const timeout=setTimeout(()=>{
         pending.delete(id)
-        reject(params?.name==='git_action'||method==='ui/message'
+        reject(params?.name==='git_action'||params?.name==='set_agent_limit'||method==='ui/message'
           ?Error('请求结果未确认，请先核实执行情况。'):connectionError())
       },params?.name==='git_action'?55000:12000)
       pending.set(id,{resolve,reject,timeout})
@@ -47,7 +47,7 @@
   let handshake=window.sidebarSequence?Promise.resolve():null
   function ready(){
     if(!handshake)handshake=rpc('ui/initialize',{
-      appInfo:{name:'Better Sidebar',version:'2.2.2'},
+      appInfo:{name:'Better Sidebar',version:'2.3.0'},
       appCapabilities:{},protocolVersion:'2026-01-26'
     }).then(()=>{
       post({method:'ui/notifications/initialized'})
@@ -121,6 +121,17 @@
     try{await ready()}catch(error){throw Object.assign(error,{notSent:true})}
     const result=await rpc('ui/message',{role:'user',content:[{type:'text',text}]})
     if(result?.isError)throw Object.assign(Error('客户端未接受请求'),{notSent:true})
+  },async setAgentLimit(expected,value,guidance={}){
+    if(tab!=='agents')throw Error('请在子代理面板修改默认数量。')
+    await ready()
+    const uncertain='保存结果未确认，请关闭弹窗并刷新查看全局默认值。'
+    let result
+    try{result=await rpc('tools/call',{name:'set_agent_limit',arguments:{expected,value,...guidance}})}
+    catch(error){throw error.notSent?error:Error(uncertain)}
+    const data=(result?._meta?.sidebar||result?.structuredContent?.sidebar)?.value
+    if(data?.error)throw Error(data.error)
+    if(result?.isError||data?.value!==value||data?.default!==guidance.default)throw Error(uncertain)
+    return data
   },async operate(args){
     await ready()
     let result

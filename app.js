@@ -92,10 +92,15 @@ async function api(kind,id='',path='',before){
 function showTree(){
   const {nodes=[],tokens=0,warning}=sessions||{}
   if(nativePanel){
-    $('boundTitle').textContent=nodes[0]?.task||''
+    $('boundTitle').textContent=$('boundTitle').title=nodes[0]?.task||''
     $('boundTitle').hidden=!nodes.length
+    $('agentLimit').hidden=nativePanel.tab!=='agents'
   }else picker('session',(sessions?.sessions||[]).map(s=>[s.id,s.title]),sessions?.selected)
-  $('agentCount').textContent=nodes.length?nodes.length:''
+  const active=nodes.filter(n=>n.parent&&isActive(n)).length
+  const count=$('agentCount')
+  count.textContent=nodes.length?'活跃 '+active:''
+  count.setAttribute('data-active',String(active>0))
+  count.title=nodes.length?`运行中或等待中的子代理 ${active} 个，历史累计 ${nodes.length-1} 个，均不含主代理`:''
   $('usage').textContent=tokens?fmt(tokens)+' tokens':''
   $('usage').title='会话树累计用量（含历史轮次） '+tokens.toLocaleString()
   const shown=window.sidebarFeatures?.project(nodes)??nodes

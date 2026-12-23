@@ -6,9 +6,29 @@
   // Keep preferences local to this panel and thread. A parent stays visible
   // while any descendant needs attention or has been explicitly restored.
   const choices=new Map()
+  const fallback=new Map()
+  function readOption(name,id){
+    const key='better-sidebar.'+name+'.'+id
+    if(fallback.has(key))return fallback.get(key)
+    try{return window.localStorage.getItem(key)}
+    catch{return null}
+  }
+  function storeOption(name,id,value){
+    const key='better-sidebar.'+name+'.'+id
+    try{
+      if(value===null)window.localStorage.removeItem(key)
+      else window.localStorage.setItem(key,value)
+      fallback.delete(key)
+      return true
+    }catch{
+      fallback.set(key,value)
+      return false
+    }
+  }
+  const autoFold=id=>readOption('autoFold',id)==='1'
   const settled=n=>n.status==='done'||n.status==='stopped'
   const recent=n=>n.completed||n.updated||0
-  function groupAgents(nodes,prefs){
+  function groupAgents(nodes,prefs,automatic){
     const byId=new Map(nodes.map(n=>[n.id,n]))
     const shown=new Set()
     function show(n){
@@ -25,12 +45,12 @@
         show(n)
         continue
       }
-      if(option?.hide && option.started!==n.started)prefs.delete(n.id)
+      if(option && option.started!==n.started)prefs.delete(n.id)
       ended.push(n)
     }
     ended.sort((a,b)=>recent(b)-recent(a))
     for(const n of ended){
-      if(shown.size>=4)break
+      if(automatic||shown.size>=4)break
       if(!prefs.get(n.id)?.hide)show(n)
     }
     // Manual restores add to the default view, never displace another card.
@@ -48,10 +68,15 @@
       return nodes
     }
     if(!choices.has(id))choices.set(id,new Map())
-    const {visible,hidden}=groupAgents(nodes,choices.get(id))
+    const automatic=autoFold(id)
+    const {visible,hidden}=groupAgents(nodes,choices.get(id),automatic)
     const parents=new Set(visible.map(n=>n.parent))
-    $('foldBar').hidden=!visible.some(n=>n.parent&&settled(n)&&!parents.has(n.id))
-    $('shownAgents').textContent='显示 '+(visible.length-1)+' / '+(nodes.length-1)+' 个子代理'
+    $('foldBar').hidden=false
+    $('foldDone').disabled=!visible.some(n=>n.parent&&settled(n)&&!parents.has(n.id))
+    $('autoFold').setAttribute('aria-pressed',String(automatic))
+    $('autoFold').title=automatic?'当前对话已开启自动收起，点击恢复默认显示':'在当前对话自动收起已结束的子代理'
+    $('shownAgents').textContent='已显示 '+(visible.length-1)+' / '+(nodes.length-1)
+    $('shownAgents').title='当前显示的子代理数 / 该对话累计子代理数（含已结束，不含主代理）'
     drawer.hidden=!hidden.length
     if(!hidden.length)drawer.open=false
     $('foldCount').textContent='已收起 · '+hidden.length
@@ -68,6 +93,11 @@
     </div>`).join(''))
     return visible
   }
+  $('autoFold').onclick=()=>{
+    if(!root||sessions?.selected!==root)return
+    storeOption('autoFold',root,autoFold(root)?null:'1')
+    showTree()
+  }
   $('foldDone').onclick=()=>{
     if(!root||sessions?.selected!==root)return
     const prefs=choices.get(root)
@@ -79,9 +109,11 @@
   $('foldRows').onclick=e=>{
     const d=e.target.closest('button')?.dataset
     const id=d?.showAgent||d?.followAgent
-    if(!id||!root||sessions?.selected!==root||!sessions.nodes.some(n=>n.id===id))return
+    if(!id||!root||sessions?.selected!==root)return
+    const node=sessions.nodes.find(n=>n.id===id)
+    if(!node)return
     if(d.followAgent){compose('follow',id);return}
-    choices.get(root).set(id,{show:true})
+    choices.get(root).set(id,{show:true,started:node.started})
     showTree()
   }
   function canFold(n){
@@ -253,8 +285,9 @@
       active=null
       signature=''
       clearNotice()
-      if(box.open&&box.dataset.mode==='agent')box.close()
+      if(box.open&&['agent','limit'].includes(box.dataset.mode))box.close()
     }
+    if(nativePanel?.tab==='agents')renderLimit()
     $('viewBar').hidden=!id
     $('tree').hidden=graph&&!!id
     $('topology').hidden=!graph||!id
@@ -363,10 +396,11 @@
     if(!box.open)box.showModal()
     content.scrollTop=0
   }
-  let operation=0
+  let operation=0,refreshLimitEditor=null
   box.onclose=()=>{
     if(box.open)return
     operation++
+    refreshLimitEditor=null
     content.replaceChildren()
     $('actionButtons').replaceChildren()
   }
@@ -406,7 +440,162 @@
     host.addEventListener('close',clearNotice,{once:true})
     noticeTimer=setTimeout(clearNotice,8000)
   }
+  // The host's reported capacity can lag behind settings. Never use it as
+  // a default or as a validator for a conversation's local preference.
+  const ceiling=10,initialDefault=5
+  const allowed=n=>Number.isInteger(n)&&n>=1&&n<=ceiling
+  const globalDefault=limit=>allowed(limit?.default)?limit.default:initialDefault
+  function chatLimit(id){
+    const value=Number(readOption('limit',id))
+    return allowed(value)?value:null
+  }
+  function allocation(){
+    const personal=chatLimit(root)
+    const max=personal??globalDefault(sessions?.agentLimit)
+    return {label:(personal?'对话 ':'默认 ')+max+' · 最高 '+ceiling,max}
+  }
+  function renderLimit(){
+    $('limitLabel').textContent=allocation().label
+    if(box.open&&box.dataset.mode==='limit')refreshLimitEditor?.(sessions?.agentLimit)
+    if(box.open&&box.dataset.mode==='agent'&&$('orderPrompt'))$('orderPrompt').textContent=assignPrompt()
+  }
+  $('agentLimit').onclick=()=>{
+    if(nativePanel?.tab!=='agents')return
+    const gen=++operation,id=root,original=chatLimit(id)
+    let limit=sessions?.agentLimit,chat=!!id,busy=false,follow=false
+    const current=()=>gen===operation&&box.open&&id===root&&!document.hidden
+    clearNotice()
+    open('limit','子代理分工数量',`
+      <div class="limitTabs"><button id="limitChat">当前对话</button><button id="limitGlobal">全局默认</button></div>
+      <div class="line"><label for="limitValue" id="limitCaption"></label><small class="space" id="limitRange">最高 10 个</small></div>
+      <div class="limitStep">
+        <button id="limitDown" aria-label="减少一个">−</button>
+        <input id="limitValue" type="number" inputmode="numeric" min="1" max="10" step="1" aria-describedby="limitHelp">
+        <button id="limitUp" aria-label="增加一个">＋</button>
+      </div>
+      <button id="limitDefault"></button>
+      <label class="rememberLimit" id="rememberRow"><input type="checkbox" id="rememberLimit">让新对话也记住分工偏好</label>
+      <small id="limitHelp"></small>
+      <small id="limitNotice" hidden></small>`)
+    const input=$('limitValue'),down=$('limitDown'),up=$('limitUp'),reset=$('limitDefault')
+    const globalTab=$('limitGlobal'),chatTab=$('limitChat'),remember=$('rememberLimit')
+    const currentDefault=()=>globalDefault(limit)
+    const supported=(state=limit)=>allowed(state?.default)&&!state.error
+    const hasPreference=()=>!!limit?.preference&&!limit.preference.error
+    const draft=()=>chat&&follow?null:input.valueAsNumber
+    const sync=()=>{
+      const value=draft()
+      const persist=!chat&&hasPreference()&&remember.checked
+      const changed=chat?original!==value:
+        value!==currentDefault()||limit?.value!==ceiling||
+        (hasPreference()&&limit.preference.value!==(persist?value:null))
+      const locked=busy||(!chat&&!supported())
+      input.disabled=locked
+      input.max=ceiling
+      cancel.disabled=globalTab.disabled=busy
+      chatTab.disabled=busy||!id
+      down.disabled=locked||!Number.isFinite(input.valueAsNumber)||input.valueAsNumber<=1
+      up.disabled=locked||input.valueAsNumber>=ceiling
+      reset.disabled=locked||(chat?follow:value===initialDefault)
+      remember.disabled=locked
+      save.disabled=locked||!allowed(input.valueAsNumber)||!changed
+      save.textContent=busy?'保存中…':persist?'保存并记住':'保存'
+    }
+    const describe=()=>{
+      $('limitCaption').textContent=chat?'本对话的子代理数':'未单独设置的对话'
+      reset.textContent=chat?'跟随全局默认（'+currentDefault()+' 个）':'恢复默认（'+initialDefault+' 个）'
+      $('rememberRow').hidden=chat||!hasPreference()||!supported()
+      $('limitHelp').textContent=chat
+        ?'只影响本对话从侧栏分派的任务，可高于或低于全局默认值。'
+        :'只影响跟随默认值的对话。单独设置的数量保持不变。'+(hasPreference()?'勾选后会同步更新 '+limit.preference.file+' 中的分工偏好。':'')
+      let warning=''
+      if(!chat&&!supported())warning=limit?.error||'请在 MCP 设置中重载 better_sidebar 后修改全局默认。当前对话可直接设置。'
+      else if(!chat&&limit.preference?.error)warning=limit.preference.error
+      else if(!chat&&limit.value!==ceiling)warning='保存时会将 Codex 并发上限设为 10，已有对话可能沿用原上限。'
+      else if(chat&&allowed(limit?.value)&&limit.value<ceiling)warning='可保存到 10 个。Codex 当前配置为 '+limit.value+' 个，实际并发可能受限。'
+      $('limitNotice').textContent=warning
+      $('limitNotice').hidden=!warning
+    }
+    const select=value=>{
+      follow=chat&&value===null
+      input.value=follow?currentDefault():value
+      note.textContent=''
+      sync()
+    }
+    // Refresh only inherited values. Keep a local draft and a global
+    // editor's original snapshot until the user chooses to save or cancel.
+    refreshLimitEditor=next=>{
+      if(!current()||busy||!next)return
+      if(!chat){
+        // An old worker or read error left this editor locked, with no draft.
+        if(!supported()&&supported(next))choose(false)
+        return
+      }
+      const old=currentDefault(),oldCap=limit?.value
+      limit=next
+      if(currentDefault()===old&&limit.value===oldCap)return
+      if(follow)input.value=currentDefault()
+      describe()
+      sync()
+    }
+    const choose=local=>{
+      chat=local
+      limit=sessions?.agentLimit
+      globalTab.setAttribute('aria-pressed',String(!chat))
+      chatTab.setAttribute('aria-pressed',String(chat))
+      remember.checked=allowed(limit?.preference?.value)
+      describe()
+      select(chat?original:currentDefault())
+      input.focus()
+      input.select()
+    }
+    const cancel=button('取消',()=>box.close())
+    const save=button('保存',async()=>{
+      if(busy||!current()||!allowed(input.valueAsNumber))return
+      const value=draft()
+      if(chat){
+        if(!id||sessions?.selected!==id||chatLimit(id)!==original)
+          throw Error('对话设置已变化，请重新打开弹窗。')
+        const stored=storeOption('limit',id,follow?null:String(value))
+        box.close()
+        showTree()
+        deliveryNotice((follow?'已跟随全局默认，当前为 '+currentDefault()+' 个。':'已为本对话保存 '+value+' 个，其他对话不变。')+(stored?'':'本地存储不可用，仅本次打开有效。'))
+        return
+      }
+      if(!supported())return
+      busy=true
+      sync()
+      try{
+        const settings={expectedDefault:currentDefault(),default:value}
+        if(hasPreference())Object.assign(settings,{preference:limit.preference,remember:remember.checked})
+        const result=await nativePanel.setAgentLimit(limit.value,ceiling,settings)
+        if(!current())return
+        sessions.agentLimit=result
+        box.close()
+        showTree()
+        deliveryNotice('全局默认已设为 '+value+' 个，最高仍为 10 个。'+(result.warning||''))
+        refresh()
+      }finally{
+        busy=false
+        if(current())sync()
+      }
+    },true)
+    globalTab.onclick=()=>choose(false)
+    chatTab.onclick=()=>choose(true)
+    remember.onchange=sync
+    down.onclick=()=>select(Math.min(ceiling,Math.ceil(input.valueAsNumber)-1))
+    up.onclick=()=>select(allowed(input.valueAsNumber)?input.valueAsNumber+1:1)
+    reset.onclick=()=>select(chat?null:initialDefault)
+    input.oninput=()=>{
+      follow=false
+      note.textContent=allowed(input.valueAsNumber)?'':'请输入 1 到 10 之间的整数。'
+      sync()
+    }
+    input.onkeydown=e=>{if(e.key==='Enter'&&!e.isComposing)save.click()}
+    choose(chat)
+  }
   const orders={assign:'分派任务',message:'发送消息',follow:'追加任务',stop:'请求停止'}
+  const assignPrompt=()=>'请在当前对话中按需分工，最多同时使用 '+allocation().max+' 个子代理（主代理不占名额）。优先复用合适的空闲代理，独立任务充足且并行能提效时优先用足名额，简单任务无需凑数。以实际可用名额和用户本轮要求为准。'
   function compose(kind,targetId=focusedAgent){
     const n=sessions?.nodes.find(node=>node.id===(kind==='assign'?root:targetId))
     if(!n||!root||sessions.selected!==root)return
@@ -415,9 +604,9 @@
     const target=kind==='assign'?'主代理':`${n.name} · ${n.path}`
     const context=root
     const current=()=>gen===operation&&box.open&&root===context&&sessions?.selected===context
-    const prompt=kind==='assign'?'请在当前对话中创建一个子代理，分派以下任务：':
+    const prompt=kind==='assign'?assignPrompt():
       `请仅对当前对话中路径为 ${n.path}、名称为 ${n.name} 的子代理${kind==='stop'?'停止其当前任务，保留已完成的修改并报告状态。':kind==='follow'?'追加以下任务：':'转达以下消息：'}`
-    open('agent',orders[kind],`<small>目标 · ${esc(target)}</small><p>${esc(prompt)}</p>`+
+    open('agent',orders[kind],`<small>目标 · ${esc(target)}</small><p${kind==='assign'?' id="orderPrompt"':''}>${esc(prompt)}</p>`+
       (kind==='stop'?'':'<textarea id="orderText" maxlength="3500" rows="5" placeholder="输入具体要求…" aria-label="指令内容"></textarea>')+
       '<small>主对话忙时会排队。想立即引导本轮，请复制指令后在主输入框使用单次引导快捷键。</small>')
     const input=$('orderText')
@@ -427,7 +616,7 @@
       if(!current()||!sessions.nodes.some(v=>v.id===n.id))throw Error('对话已改变，请重新选择目标。')
       const body=input?.value.trim()
       if(kind!=='stop'&&!body)throw Error('请先输入具体要求。')
-      return prompt+(body?'\n'+body:'')
+      return (kind==='assign'?assignPrompt():prompt)+(body?'\n'+body:'')
     }
     const guide='粘贴到主输入框，用单次引导快捷键发送（设置 → 通用 → 后续消息行为可查看）。'
     const caution='请先检查主对话和队列，避免重复发送。'

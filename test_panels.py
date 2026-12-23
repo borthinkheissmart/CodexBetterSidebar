@@ -32,6 +32,7 @@ class Panels(unittest.TestCase):
             self.assertIn(f'data-panel="{tab}"', html)
             self.assertIn(f'data-build="{panels.view_revision()}"',html)
             self.assertIn("ui/initialize", html)
+            self.assertNotIn("ui/update-model-context", html)
             self.assertNotIn('src="app.js"', html)
             self.assertNotIn('href="style.css"', html)
             self.assertNotIn('127.0.0.1', html)
@@ -62,9 +63,12 @@ class Panels(unittest.TestCase):
         raw = subprocess.check_output([sys.executable, "-B", str(Path(panels.__file__))],
                                        input=data.encode(), timeout=30)
         results = [json.loads(line)["result"] for line in raw.splitlines()]
-        self.assertEqual(len(results[1]["tools"]), 3)
-        self.assertFalse(results[1]["tools"][-1]["annotations"]["readOnlyHint"])
-        self.assertNotIn("openai/ui",results[1]["tools"][-1]["_meta"])
+        tools = {t["name"]: t for t in results[1]["tools"]}
+        self.assertEqual(set(tools), {"show_agents", "show_git", "git_action", "set_agent_limit"})
+        for name in ("git_action", "set_agent_limit"):
+            self.assertFalse(tools[name]["annotations"]["readOnlyHint"])
+            self.assertNotIn("openai/ui", tools[name]["_meta"])
+            self.assertEqual(tools[name]["_meta"]["ui"]["visibility"], ["app"])
         self.assertIn("nodes", results[2]["_meta"]["sidebar"]["value"])
         self.assertIn("commits", results[3]["_meta"]["sidebar"]["value"])
         self.assertTrue(results[4]["isError"])

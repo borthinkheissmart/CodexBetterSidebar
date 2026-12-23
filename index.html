@@ -18,8 +18,14 @@
 </header>
 <main>
 <section id="agents">
-<div class="line"><h2>代理分工</h2><span id="agentCount" class="count"></span><span class="space"></span><small id="usage"></small></div>
-<div id="boundTitle" hidden></div>
+<div class="line agentHeading">
+  <div class="line"><h2>代理分工</h2><span id="agentCount" class="count"></span></div>
+  <button id="agentLimit" hidden aria-haspopup="dialog" aria-controls="actionBox" title="设置当前对话数量或全局默认值">
+    <span id="limitLabel">分工数量</span>
+    <svg width="14" height="14" viewBox="0 0 16 16" fill="none" aria-hidden="true"><path d="m4 6 4 4 4-4" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/></svg>
+  </button>
+  <div class="line agentMeta"><div id="boundTitle" hidden></div><small id="usage"></small></div>
+</div>
 <label class="picker"><i id="chatIcon"></i><select aria-label="选择会话" id="session"></select><b>⌄</b></label>
 <div id="viewBar" hidden><button id="listView">列表</button><button id="mapView">拓扑图</button><span class="space"></span><button id="assign">＋ 分派任务</button></div>
 <div id="tree" class="box">正在读取会话…</div>
@@ -28,7 +34,9 @@
 <div class="mapBtns"><button id="zoomOut" aria-label="缩小">−</button><button id="fitMap" title="适应窗口">适应</button><button id="zoomIn" aria-label="放大">＋</button></div>
 <small class="mapHint">滚轮缩放 · Shift + 滚轮上下移动拓扑图</small>
 </div>
-<div id="foldBar" hidden><small id="shownAgents"></small><button id="foldDone">收起已结束</button></div>
+<div id="foldBar" hidden><small id="shownAgents"></small>
+  <div class="foldControls"><button id="foldDone">收起已结束</button><button id="autoFold" aria-pressed="false">自动收起</button></div>
+</div>
 <details id="foldedAgents" hidden>
   <summary><strong id="foldCount"></strong><span id="foldPreview"></span></summary>
   <div id="foldRows"></div>
@@ -47,7 +55,7 @@
 </div>
 </section>
 </main>
-<footer><span>Better Sidebar · 2.2.2</span><span id="time"></span></footer>
+<footer><span>Better Sidebar · 2.3.0</span><span id="time"></span></footer>
 <dialog><div class="bar"><strong id="detailTitle"></strong><span class="space"></span><button id="close" aria-label="关闭预览">×</button></div><div id="detail"></div></dialog>
 <dialog id="actionBox"><div class="bar"><strong id="actionTitle"></strong><span class="space"></span><button id="cancelAction" aria-label="关闭操作">×</button></div><div id="actionContent"></div><div id="actionNote" role="status"></div><div id="actionButtons"></div></dialog>
 </body></html>
