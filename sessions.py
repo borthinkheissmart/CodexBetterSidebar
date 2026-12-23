@@ -135,6 +135,8 @@ class _Tail:
         self.version = None
         self.status, self.activity = "pending", "等待活动记录"
         self.started = 0
+        self.turn = self.previous_turn = None
+        self.turn_key = ""
         self.completed = 0
         self.model = ""
         self.summary = ""
@@ -169,15 +171,27 @@ class _Tail:
         if record.get("type") == "event_msg" and kind in _EVENTS:
             self.status, self.activity = _EVENTS[kind]
             self.pending.clear()
+            start = payload.get("started_at")
+            if type(start) in (int, float) and start > 0:
+                self.started = int(start)
+            elif kind == "task_started":
+                self.started = 0
             if kind == "task_started":
                 self.summary = self.file_work = self.command_work = ""
+                turn_id = payload.get("turn_id")
+                if isinstance(turn_id, str) and re.fullmatch(r"[A-Za-z0-9_-]{1,128}", turn_id):
+                    self.turn_key = marker = turn_id
+                else:
+                    # Separate legacy events even with second-resolution clocks.
+                    # Never expose the file offset as a task identifier.
+                    self.turn_key = str(start) if self.started else ""
+                    marker = (self.started, self.offset)
+                if marker != self.turn:
+                    self.previous_turn, self.turn = self.turn, marker
             elif summarize and kind == "task_complete":
                 self.summary = brief(payload.get("last_agent_message"), final=True) or self.summary
             end = payload.get("completed_at")
             self.completed = int(end) if isinstance(end,(float,int)) else 0
-            start = payload.get("started_at")
-            if isinstance(start, (float, int)):
-                self.started = int(start)
         elif record.get("type") == "event_msg" and kind == "item_completed" and summarize:
             item = payload.get("item")
             if not isinstance(item, dict):
@@ -275,7 +289,63 @@ def _tail(path, key, child_path):
     return _Tail()
 
 
+class _TurnUsage:
+    """Keep only a high-water counter per thread and the current turn's deltas."""
+    def __init__(self):
+        self.turn = self.usage = None
+        self.finished = False
+        self.high = {}
+
+    def sample(self, root, rows, seen, tail):
+        if tail is None and self.turn is not None:
+            # A temporary log outage isn't an idle boundary or a fresh baseline.
+            if self.usage:
+                self.usage["partial"] = True
+            return None
+        counters = {key: rows[key]["tokens_used"] for key in seen
+                    if type(rows[key]["tokens_used"]) is int and rows[key]["tokens_used"] >= 0}
+        turn = tail.turn if tail else None
+        active = tail is not None and tail.status in _ACTIVE
+        if turn != self.turn:
+            # Only bridge from a sampled idle state into the very next turn.
+            # A gap or a switch between two busy turns has no reliable baseline.
+            continuous = (turn is not None and self.finished and self.turn == tail.previous_turn
+                          and root in self.high)
+            self.usage = None
+            if turn is not None and (active or continuous):
+                self.usage = dict(main=0, agents=0, total=0, partial=not continuous)
+            self.high = {k: v for k, v in self.high.items() if k in seen} if continuous else {}
+        self.turn, self.finished = turn, not active
+        if self.usage is None:
+            self.high = counters
+            return None
+        if len(counters) != len(seen) or self.high.keys() - seen:
+            self.usage["partial"] = True
+        for key, value in counters.items():
+            previous = self.high.get(key)
+            if previous is None:
+                # A newly indexed child can be a reused or forked thread.
+                # Its first nonzero reading is not necessarily this turn's usage.
+                if value:
+                    self.usage["partial"] = True
+                self.high[key] = value
+            elif value < previous:
+                # Ignore stale index snapshots; a later catch-up must not count twice.
+                self.usage["partial"] = True
+            else:
+                self.usage["main" if key == root else "agents"] += value - previous
+                self.high[key] = value
+        self.usage["total"] = self.usage["main"] + self.usage["agents"]
+        return dict(self.usage)
+
+
+@lru_cache(maxsize=64)
+def _meter(home, thread_id, workspace):
+    return _TurnUsage()
+
+
 def _node(row, parent, home):
+    tail = None
     model, completed = "", 0
     path = row["agent_path"] or ""
     task = _label(path.rsplit("/", 1)[-1], "子任务") if parent else _label(row["name"], "会话 " + row["id"][-6:])
@@ -296,7 +366,7 @@ def _node(row, parent, home):
         pass
     if status in _ACTIVE and time.time() - row["updated_at"] > 1800:
         status, activity = "stale", "长时间无更新 · " + activity
-    return {
+    node = {
         "id": row["id"], "parent": parent,
         "name": _label(row["agent_nickname"], "子代理") if parent else "主代理",
         "role": _label(row["agent_role"], "subagent") if parent else "root",
@@ -304,6 +374,7 @@ def _node(row, parent, home):
         "updated": row["updated_at"], "started": started, "model":model, "completed":completed,
         "activity": activity, "brief": summary or work, "work": work, "tokens": row["tokens_used"] or 0,
     }
+    return node, tail if status not in ("pending", "unavailable") else None
 
 
 def get_thread(thread_id, agent_id="", *, workspace=None, before=None):
@@ -346,9 +417,15 @@ def get_thread(thread_id, agent_id="", *, workspace=None, before=None):
                 if key in seen:
                     continue
                 seen.add(key)
-                nodes.append(_node(rows[key], parent, home))
+                node, tail = _node(rows[key], parent, home)
+                if key == thread_id:
+                    main_tail = tail
+                nodes.append(node)
                 stack.extend((child, key) for child in reversed(children[key]))
-        value = dict(selected=thread_id, nodes=nodes, tokens=sum(n["tokens"] for n in nodes))
+            usage = _meter(home, thread_id, workspace).sample(thread_id, rows, seen, main_tail)
+            turn_key = main_tail.turn_key if main_tail else ""
+        value = dict(selected=thread_id, nodes=nodes, tokens=sum(n["tokens"] for n in nodes),
+                     usage=usage, turnKey=turn_key)
         if agent_id in seen and agent_id != thread_id:
             from activity import agent_activity
             value["detail"] = agent_activity(home, rows[agent_id], {k:rows[k] for k in seen}, before)
@@ -391,7 +468,7 @@ def get_sessions(workspace: Path, selected: str = "") -> dict:
     key = selected or result["sessions"][0]["id"]
     result["selected"] = key
     with _LOCK:
-        nodes = [_node(rows[k], parent, home) for k, parent in trees[key].items()]
+        nodes = [_node(rows[k], parent, home)[0] for k, parent in trees[key].items()]
     result["nodes"] = nodes
     result["tokens"] = sum(node["tokens"] for node in nodes)
     return result

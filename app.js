@@ -146,13 +146,37 @@ function historyView(commits){
     return `<div class="commit" title="${esc(c.subject)} · ${stamp(c.time)}"><svg width="${x(Math.max(before.length,lanes.length))}" height="52">${graph}<circle cx="${x(col)}" cy="26" r="4" fill="${colors[col%4]}" stroke="#18191b" stroke-width="1.5"/></svg><span class="txt"><strong>${esc(c.subject)}</strong><small>${esc(c.author)} · ${esc(stamp(c.time).split(' ')[0])}</small></span><span class="hash">${esc(c.id)}</span></div>`
   }).join('')
 }
+function setGit(data){
+  const selected=data?.selected||''
+  // Two chats can use the same repository. Never retain a preview or a
+  // confirmation from the previous chat, even if the path still exists.
+  if(repo!==selected||git?.scope!==data?.scope){
+    files=null
+    page=12
+    visibleCount=50
+    if(nativePanel&&git){
+      ++requestId
+      window.sidebarFeatures?.resetGit()
+      document.querySelector('dialog').close()
+      $('detailTitle').textContent=$('detail').textContent=''
+    }
+  }
+  git=data
+  repo=selected
+}
 function showRepo(){
   const browse=tab==='files', changes=git?.files||[], history=git?.commits||[]
-  picker('project',(git?.repos||[]).map(r=>[r,r]),git?.selected)
+  if(nativePanel){
+    $('boundRepo').hidden=!git?.selected
+    put('boundRepo',git?.selected?`${icon('files')}<span class="txt"><strong title="${esc(git.selected)}">${esc(git.selected)}</strong><small>${esc(git.reason)}</small></span>`:'')
+    $('gitGuidance').hidden=!git?.guidance
+    put('gitGuidance',git?.guidance?`${icon('root')}<span>${esc(git.guidance)}</span>`:'')
+  }else picker('project',(git?.repos||[]).map(r=>[r,r]),git?.selected)
   $('gitHeading').textContent=browse?'已跟踪文件':'Git 变更'
   $('changeCount').textContent=browse?(files?.length??''):(git?.selected?changes.length:'')
   put('stats',browse||!changes.length?'':delta(changes.reduce((s,f)=>s+f.added,0),changes.reduce((s,f)=>s+f.deleted,0)))
-  put('branch',git?.selected?`${icon('git',15)}<span>${esc(git.branch)}</span><span class="hash">${esc(git.head)}</span><span class="space"></span><small>↑ ${git.ahead}　↓ ${git.behind}</small>`:esc(errors.git||'工作区未找到 Git 仓库'))
+  const missing=errors.git||git?.warning||(nativePanel?'正在识别当前对话的仓库…':'工作区未找到 Git 仓库')
+  put('branch',git?.selected?`${icon('git',15)}<span>${esc(git.branch)}</span><span class="hash">${esc(git.head)}</span><span class="space"></span><small>↑ ${git.ahead}　↓ ${git.behind}</small>`:esc(missing))
   $('explorer').hidden=!browse||!git?.selected
   $('changes').hidden=browse||!git?.selected
   window.sidebarFeatures?.gitControls(browse,changes)
@@ -211,7 +235,7 @@ async function checkWebView(manual){
   if(!webAssets)webAssets=snapshot
   if(webAssets!==snapshot)return ()=>{location.reload();return true}
 }
-async function checkUpdate(manual){
+async function checkUpdate(manual,readOK=true){
   if(checking||document.hidden)return
   checking=true
   const notice=$('updateNotice')
@@ -228,18 +252,28 @@ async function checkUpdate(manual){
         clearTimeout(timer)
         return
       }
-    }else if(manual){
+    }else if(manual&&readOK){
       $('time').textContent='已刷新 '+new Date().toLocaleTimeString('zh-CN',{hour12:false})
     }
     notice.hidden=true
   }catch{
     if(manual){
-      notice.textContent='数据已刷新，无法检查界面版本。请重新加载 better_sidebar 服务。'
+      notice.textContent='无法检查界面版本。请重新加载 better_sidebar 服务。'
       notice.hidden=false
     }
   }finally{checking=false}
 }
+function gitStatus(code){
+  switch(code){
+    case 'legacy':return '待重载'
+    case 'outside':return '超出范围'
+    case 'no_repo':return '无仓库'
+    case 'ambiguous':return '多项目'
+    default:return '等待匹配'
+  }
+}
 async function refresh(manual=false){
+  if(nativePanel?.tab==='git'&&document.hidden)return
   const current=++epoch
   let reconnecting=false
   clearTimeout(timer)
@@ -256,16 +290,13 @@ async function refresh(manual=false){
         if(data.warning)errors.sessions=data.warning
         if(!nativePanel&&data.selected)session=data.selected
         if(detailRoot && detailRoot!==data.selected)closeAgent()
-      }else if(kind==='git'){
-        git=data
-        if(repo!==git.selected)files=null
-        repo=git.selected
-      }else files=data
+      }else if(kind==='git')setGit(data)
+      else files=data
     }catch(e){
       if(current!==epoch)return
       reconnecting=!!e.transient
       errors[kind]=e.message==='Failed to fetch'?'本地服务已断开，请运行 Start.cmd。':e.message
-      if(kind==='git'){git=null;repo=''}
+      if(kind==='git')setGit(null)
       if(kind==='sessions'){sessions=null;closeAgent()}
       if(kind==='files')files=null
     }
@@ -273,7 +304,7 @@ async function refresh(manual=false){
   const reads=[]
   if(tab==='agents'||tab==='overview')reads.push(read('sessions',nativePanel?'':session))
   else delete errors.sessions
-  if(tab!=='agents')reads.push(read('git',repo))
+  if(tab!=='agents')reads.push(read('git',nativePanel?'':repo))
   else delete errors.git
   await Promise.all(reads)
   if(current!==epoch)return
@@ -281,14 +312,15 @@ async function refresh(manual=false){
   else delete errors.files
   if(current!==epoch)return
   const error=Object.values(errors)[0]
-  $('live').textContent=reconnecting?'重连中':error?'读取异常':'实时'
-  $('live').className=reconnecting?'waiting':error?'error':'ok'
-  $('live').title=error||'每 4 秒刷新'
+  const unbound=nativePanel?.tab==='git'&&!repo&&!error
+  $('live').textContent=reconnecting?'重连中':error?'读取异常':unbound?gitStatus(git?.code):'实时'
+  $('live').className=reconnecting||unbound?'waiting':error?'error':'ok'
+  $('live').title=error||git?.warning||'每 4 秒刷新'
   $('time').textContent='上次检查 '+new Date().toLocaleTimeString('zh-CN',{hour12:false})
   $('refresh').disabled=false
   render()
-  timer=setTimeout(refresh,document.hidden?30000:4000)
-  if(!error)checkUpdate(manual===true)
+  timer=setTimeout(refresh,document.hidden||git?.code==='legacy'?30000:4000)
+  if(!error||nativePanel?.tab==='git'&&manual===true)checkUpdate(manual===true,!error)
 }
 function switchTab(name){
   tab=name
@@ -477,7 +509,7 @@ if(!nativePanel)$('session').onchange=e=>{
   history.replaceState(null,'',url)
   refresh()
 }
-$('project').onchange=e=>{
+if(!nativePanel)$('project').onchange=e=>{
   repo=e.target.value
   files=git=null
   page=12
@@ -510,15 +542,22 @@ document.addEventListener('click',event=>{
 document.addEventListener('visibilitychange',()=>{if(!document.hidden)refresh()})
 if(nativePanel){
   $('session').parentElement.remove()
+  $('project').parentElement.remove()
   document.querySelector('.bar strong').textContent=tabs[tab]==='代理'?'子代理':'Git'
   document.querySelector('nav').hidden=true
   $('agents').hidden=tab!=='agents'
   $('repo').hidden=tab==='agents'
 }
-if(nativePanel?.tab==='agents')document.addEventListener('visibilitychange',()=>{
+if(nativePanel)document.addEventListener('visibilitychange',()=>{
   if(document.hidden){
     ++epoch
     clearTimeout(timer)
+    if(nativePanel.tab==='git'){
+      delete errors.git
+      setGit(null)
+      render()
+      return
+    }
     closeAgent()
     sessions=null
     render()

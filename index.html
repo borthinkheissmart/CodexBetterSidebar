@@ -27,6 +27,24 @@
   <div class="line agentMeta"><div id="boundTitle" hidden></div><small id="usage"></small></div>
 </div>
 <label class="picker"><i id="chatIcon"></i><select aria-label="选择会话" id="session"></select><b>⌄</b></label>
+<details id="smartDelegation" hidden>
+  <summary><strong>智能分工</strong><span id="delegationMode"></span><span id="delegationCount" title="本轮建议同时使用的子代理总数，含已活跃的子代理"></span></summary>
+  <div>
+    <div class="limitTabs" role="group" aria-label="当前对话的分工模式">
+      <button id="modeSave" title="优先减少重复上下文和 Token 用量">节省</button>
+      <button id="modeBalanced" title="兼顾速度与 Token 用量">均衡</button>
+      <button id="modeSpeed" title="独立任务可并行时优先缩短耗时">性能</button>
+    </div>
+    <div class="delegationAssessment"><span id="delegationParallel"></span><span id="delegationReason"></span></div>
+    <small id="delegationUsage"></small>
+    <small id="delegationNotice" role="status" hidden></small>
+    <details id="recentUsage" hidden>
+      <summary>最近用量<span id="recentUsageCount"></span></summary>
+      <small>本对话最近结束的轮次排在前面。峰值只统计侧栏观测到的活跃子代理。</small>
+      <ol id="usageRows"></ol>
+    </details>
+  </div>
+</details>
 <div id="viewBar" hidden><button id="listView">列表</button><button id="mapView">拓扑图</button><span class="space"></span><button id="assign">＋ 分派任务</button></div>
 <div id="tree" class="box">正在读取会话…</div>
 <div id="topology" hidden>
@@ -45,7 +63,9 @@
 <section id="repo">
 <div class="line"><h2 id="gitHeading">Git 变更</h2><span id="changeCount" class="count"></span><span class="space"></span><span id="stats"></span></div>
 <label class="picker"><i id="repoIcon"></i><select aria-label="选择仓库" id="project"></select><b>⌄</b></label>
+<div id="boundRepo" class="line" role="group" aria-label="当前对话的仓库" hidden></div>
 <div id="branch"></div>
+<div id="gitGuidance" role="note" aria-label="代理使用 Git 的建议" hidden></div>
 <div id="gitBar" hidden></div>
 <div id="changes"></div>
 <div id="history"></div>
@@ -55,7 +75,7 @@
 </div>
 </section>
 </main>
-<footer><span>Better Sidebar · 2.3.1</span><span id="time"></span></footer>
+<footer><span>Better Sidebar · 2.4.0</span><span id="time"></span></footer>
 <dialog><div class="bar"><strong id="detailTitle"></strong><span class="space"></span><button id="close" aria-label="关闭预览">×</button></div><div id="detail"></div></dialog>
 <dialog id="actionBox"><div class="bar"><strong id="actionTitle"></strong><span class="space"></span><button id="cancelAction" aria-label="关闭操作">×</button></div><div id="actionContent"></div><div id="actionNote" role="status"></div><div id="actionButtons"></div></dialog>
 </body></html>

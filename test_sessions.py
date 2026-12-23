@@ -52,6 +52,115 @@ class SessionTests(unittest.TestCase):
         with self.log(key).open("a", encoding="utf8") as f:
             f.write(json.dumps(entry) + end)
 
+    def start(self, key, **payload):
+        with self.log(key).open("a", encoding="utf8") as f:
+            f.write(json.dumps(dict(type="event_msg", payload=dict(type="task_started", **payload)))+"\n")
+
+    def tokens(self, **values):
+        self.db.executemany("UPDATE threads SET tokens_used=? WHERE id=?",
+                            [(value, key) for key, value in values.items()])
+        self.db.commit()
+
+    def test_turn_usage_never_counts_history_when_opened_mid_task(self):
+        self.add("root")
+        self.add("child", "root")
+        self.add("nested", "child")
+        self.tokens(root=800000, child=700000, nested=98000)
+        self.start("root", turn_id="turn-1", started_at=self.now)
+        first = get_thread("root")
+        self.assertEqual(first["turnKey"], "turn-1")
+        self.assertEqual(first["tokens"], 1598000)
+        self.assertEqual(first["usage"], dict(main=0, agents=0, total=0, partial=True))
+        self.tokens(root=800080, child=700020, nested=98010)
+        expected = dict(main=80, agents=30, total=110, partial=True)
+        self.assertEqual(get_thread("root")["usage"], expected)
+        self.assertEqual(get_thread("root")["usage"], expected)
+        self.assertEqual(first["usage"]["total"], 0)
+
+    def test_turn_usage_rebases_reused_children_keeps_completion_and_late_counts(self):
+        self.add("root")
+        self.add("old", "root")
+        self.start("root", turn_id="earlier")
+        self.append("root", "task_complete")
+        self.assertIsNone(get_thread("root")["usage"])
+        self.start("root", turn_id="new")
+        self.tokens(root=133, old=130)
+        self.assertEqual(get_thread("root")["usage"], dict(main=10, agents=7, total=17, partial=False))
+        self.append("root", "task_complete")
+        self.tokens(root=140)
+        self.assertEqual(get_thread("root")["usage"]["total"], 24)
+        self.tokens(old=132)
+        self.assertEqual(get_thread("root")["usage"]["total"], 26)
+        self.start("root", turn_id="later")
+        self.tokens(root=142, old=134)
+        self.assertEqual(get_thread("root")["usage"], dict(main=2, agents=2, total=4, partial=False))
+
+    def test_turn_usage_conservative_for_late_index_entries_and_counter_regressions(self):
+        self.add("root")
+        self.assertIsNone(get_thread("root")["usage"])
+        self.start("root", started_at=self.now)
+        self.add("new", "root")
+        self.tokens(new=0)
+        self.assertFalse(get_thread("root")["usage"]["partial"])
+        self.tokens(root=150, new=20)
+        self.assertEqual(get_thread("root")["usage"]["total"], 47)
+        self.tokens(root=120, new=None)
+        self.assertEqual(get_thread("root")["usage"], dict(main=27, agents=20, total=47, partial=True))
+        self.tokens(root=160, new=25)
+        self.add("late", "root")
+        self.tokens(late=500000)
+        self.assertEqual(get_thread("root")["usage"]["total"], 62)
+        self.tokens(late=500001)
+        self.assertEqual(get_thread("root")["usage"]["total"], 63)
+
+    def test_turn_usage_isolation_and_unobserved_boundary(self):
+        self.add("root")
+        self.add("other")
+        self.start("root", turn_id="a")
+        self.start("other", turn_id="a")
+        get_thread("root")
+        get_thread("other")
+        self.tokens(root=200, other=124)
+        self.assertEqual(get_thread("other")["usage"]["total"], 1)
+        self.assertEqual(get_thread("root")["usage"]["total"], 77)
+        self.append("root", "task_complete")
+        self.start("root", turn_id="b")
+        self.tokens(root=999)
+        self.assertEqual(get_thread("root")["usage"], dict(main=0, agents=0, total=0, partial=True))
+        self.append("root", "task_complete")
+        get_thread("root")
+        self.start("root", turn_id="skipped")
+        self.append("root", "task_complete")
+        self.start("root", turn_id="last")
+        self.tokens(root=2000)
+        self.assertEqual(get_thread("root")["usage"], dict(main=0, agents=0, total=0, partial=True))
+
+    def test_turn_key_uses_only_current_root_task_metadata(self):
+        self.add("root")
+        self.add("child", "root")
+        self.start("child", turn_id="child-turn")
+        self.start("root", thread_id="other", turn_id="other-turn")
+        self.assertEqual(get_thread("root")["turnKey"], "")
+        self.start("root", started_at=self.now)
+        self.assertEqual(get_thread("root")["turnKey"], str(self.now))
+        self.start("root", turn_id="new-task", started_at=self.now)
+        self.append("root", "task_complete")
+        self.assertEqual(get_thread("root")["turnKey"], "new-task")
+        self.start("root")
+        self.assertEqual(get_thread("root")["turnKey"], "")
+
+    def test_turn_usage_keeps_baseline_across_temporary_log_outage(self):
+        self.add("root")
+        get_thread("root")
+        self.start("root", turn_id="running")
+        self.tokens(root=130)
+        self.assertEqual(get_thread("root")["usage"]["main"], 7)
+        with patch("sessions.session_log", side_effect=FileNotFoundError):
+            self.tokens(root=150)
+            self.assertIsNone(get_thread("root")["usage"])
+        self.tokens(root=160)
+        self.assertEqual(get_thread("root")["usage"], dict(main=37, agents=0, total=37, partial=True))
+
     def test_tree_and_switch(self):
         self.add("parent", updated=self.now - 40)
         self.add("agent", "parent", cwd=self.workspace / "src")

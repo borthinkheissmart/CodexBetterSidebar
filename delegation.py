@@ -8,7 +8,7 @@ import stat
 MAX_AGENTS = 10
 _SIZE = 32 * 1024
 _TAG = "CodexBetterSidebar:delegation"
-_START = re.compile(rf"(?m)^<!-- {_TAG} v([123]) (?:limit|default)=([1-9][0-9]{{0,15}}) -->(\r?\n)")
+_START = re.compile(rf"(?m)^<!-- {_TAG} v([1234]) (?:limit|default)=([1-9][0-9]{{0,15}}) -->(\r?\n)")
 _CONFLICT = "分工偏好已变化，请刷新后重试。"
 _EDITED = "分工偏好段已被编辑或重复，已保留原文，请检查用户指令文件。"
 
@@ -43,13 +43,27 @@ def _v2_block(value, nl):
     ))
 
 
-def _block(value, nl):
+def _v3_block(value, nl):
     return nl.join((
         f"<!-- {_TAG} v3 default={value} -->",
         f"主代理请按需委派子代理。每个对话的全局并发上限为 {MAX_AGENTS} 个子代理，主代理不占名额。"
         f"未单独指定时，默认最多同时使用 {value} 个子代理。用户可以为当前对话或本次任务调高或调低分工数量，本次任务的明确要求优先。"
         "始终遵守全局上限、实际权限和可用名额。优先复用有相关上下文的空闲子代理。"
         "按互不冲突的独立工作项分工，独立任务充足且并行能提效时优先用足所选名额，简单任务无需凑数。",
+        f"<!-- /{_TAG} -->", "",
+    ))
+
+
+def _block(value, nl):
+    return nl.join((
+        f"<!-- {_TAG} v4 default={value} -->",
+        f"主代理按需分工。每个对话的全局并发上限为 {MAX_AGENTS} 个子代理，主代理不占名额。"
+        f"默认最多同时使用 {value} 个子代理。用户对当前对话或本次任务的明确要求优先，始终遵守全局上限、实际权限和可用名额。",
+        "简单或必须串行的任务由主代理独立完成。复杂任务可并行或难以判断人数时，先调用 better_sidebar 的 delegation_plan "
+        "获取本对话的上限、模式和建议人数。工具不可用时按已知偏好判断。"
+        "默认均衡模式争取在总 Token 用量与手动分工相近时缩短耗时，节省模式优先降低用量，性能模式优先缩短耗时。",
+        "只拆分互不冲突的独立工作，选择能提效的最少人数，按进展调整。优先复用合适的空闲子代理，"
+        "只传必要上下文，要求简短汇报，避免重复调查和修改。",
         f"<!-- /{_TAG} -->", "",
     ))
 
@@ -94,6 +108,8 @@ def _load(home):
             block, value = _legacy_block(raw, nl), min(MAX_AGENTS, raw)
         elif version == "2":
             block, value = _v2_block(raw, nl), min(5, raw)
+        elif version == "3":
+            block, value = _v3_block(raw, nl), raw
         else:
             block, value = _block(raw, nl), raw
         if not _valid(value) or not body.startswith(block, match.start()):

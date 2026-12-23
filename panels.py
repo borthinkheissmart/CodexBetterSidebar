@@ -1,4 +1,4 @@
-"""Two native Codex thread launchers, served over MCP stdio (no HTTP)."""
+"""Native Codex thread launchers and a read-only Git check over MCP stdio."""
 import argparse
 import base64
 import hashlib
@@ -7,18 +7,30 @@ from pathlib import Path
 import sys
 
 from agent_limit import MAX_AGENTS, MAX_VALUE, read_settings, save_settings
-from gitdata import get_git, get_diff
+from gitcontext import resolve_git
+from gitdata import change_counts, get_git, get_diff, git_summary
 from sessions import get_thread
 from gitops import operate
+import planner
 
 ROOT = Path(__file__).resolve().parent
 WORKSPACE = ROOT.parent
 MIME = "text/html;profile=mcp-app"
-VERSION = "2.3.1"
+VERSION = "2.4.0"
 VIEWS = {
     "show_agents": ("子代理", "agents", ("sessions",), "查看本地工作区的子代理分工和状态"),
-    "show_git": ("Git", "git", ("git", "diff"), "查看本地 Git 变更、差异与提交图"),
+    "show_git": ("Git", "git", ("git", "diff"), "跟随当前对话查看 Git 变更、差异与提交图"),
 }
+PLAN_USAGE = (
+    "主代理自行完成简单或串行任务。复杂任务可并行或人数难判断时，先用 delegation_plan 查询当前对话的分工建议。"
+    "只传评估值，按建议选择够用的最少人数，优先复用、精简上下文和回报。用户本轮明确要求优先。"
+)
+GIT_USAGE = (
+    "修改项目代码、审查差异或处理版本管理时，优先用 git_context 只读检查当前对话的仓库。"
+    "修改前注意已有改动，修改后核对本次差异。普通问答无需调用。"
+    "未匹配或与任务目录不符时，在目标项目目录只读核对 Git 状态，不猜测其他仓库。"
+    "仅在用户明确授权的范围内执行 Git 写操作。"
+)
 
 
 def uri(name):
@@ -47,7 +59,7 @@ def icon(name):
 def descriptor(name):
     title, _, kinds, description = VIEWS[name]
     fields = ({"agent": {"type": "string"}, "before": {"type": "integer", "minimum": 1}} if name == "show_agents"
-              else {"id": {"type": "string"}, "path": {"type": "string"}})
+              else {key: {"type": "string"} for key in ("id", "path", "scope")})
     return {
         "name": name, "title": title, "description": description,
         "icons": [{"src": icon(name), "mimeType": "image/svg+xml"}],
@@ -70,9 +82,110 @@ def write_descriptor():
                            "openWorldHint":True,"idempotentHint":False},
             "inputSchema":{"type":"object","additionalProperties":False,
                            "properties":{key:{"type":"string"} for key in
-                                         ("action","repo","path","message","ticket")}},
+                                         ("action","repo","path","message","ticket","scope")}},
             "_meta":{"ui":{"visibility":["app"]},"openai/visibility":"private",
                      "openai/widgetAccessible":True}}
+
+
+def git_context_descriptor():
+    # No app entry point or widget context. Only this small read is model-facing.
+    return {"name": "git_context", "title": "检查当前对话的 Git 状态",
+            "description": GIT_USAGE + "返回仓库名、分支、变更计数和建议，不返回文件内容。",
+            "annotations": {"readOnlyHint": True, "destructiveHint": False,
+                            "openWorldHint": False, "idempotentHint": True},
+            "inputSchema": {"type": "object", "additionalProperties": False, "properties": {}}}
+
+
+def plan_descriptor():
+    return {"name": "delegation_plan", "title": "评估当前任务的子代理数量",
+            "description": PLAN_USAGE + "仅读取设置并缓存本轮数字和分类供侧栏显示，不启动或中断代理。",
+            "annotations": {"readOnlyHint": True, "destructiveHint": False,
+                            "openWorldHint": False, "idempotentHint": True},
+            "inputSchema": {"type": "object", "additionalProperties": False,
+                            "required": ["parallel_tasks", "effort", "overlap"],
+                            "properties": {
+                                "parallel_tasks": {"type": "integer", "minimum": 1, "maximum": 100,
+                                    "description": "当前阶段可同时做的独立工作项总数，含主代理的一项。串行填 1。"},
+                                "effort": {"type": "string", "enum": list(planner.EFFORT),
+                                    "description": "每项工作量，琐碎工作 small，独立功能 medium，复杂模块 large。"},
+                                "overlap": {"type": "string", "enum": list(planner.OVERLAP),
+                                    "description": "重复读取、交接和写入冲突的程度，共用大量上下文或同时修改同处为 high。"}}}}
+
+
+def choice_descriptor():
+    return {"name": "set_delegation", "title": "保存本对话的分工模式和上限",
+            "description": "仅供子代理卡片保存用户选择的当前对话偏好。",
+            "annotations": {"readOnlyHint": False, "destructiveHint": False,
+                            "openWorldHint": False, "idempotentHint": True},
+            "inputSchema": {"type": "object", "additionalProperties": False,
+                            "required": ["thread", "mode", "limit"],
+                            "properties": {"thread": {"type": "string", "maxLength": 256},
+                                           "mode": {"type": "string", "enum": list(planner.MODES)},
+                                           "limit": {"type": ["integer", "null"], "minimum": 1, "maximum": MAX_AGENTS}}},
+            "_meta": {"ui": {"visibility": ["app"]}, "openai/visibility": "private",
+                      "openai/widgetAccessible": True}}
+
+
+def _guidance(summary):
+    if not summary["selected"]:
+        return {
+            "outside": "面板不会读取范围外的仓库，也不会改用其他项目。",
+            "no_repo": "可以继续处理项目文件。只有明确需要版本管理并获得授权后才建仓。",
+            "ambiguous": "在目标仓库目录单独执行一次只读检查，面板会自动重新匹配。",
+        }.get(summary.get("code"), "先确认任务所在目录。普通问答无需使用 Git。")
+    if summary["conflicts"]:
+        return "存在合并冲突，先核对冲突文件，暂缓提交和推送。"
+    if summary["branch"] == "HEAD":
+        return "当前为分离 HEAD，提交前先确认目标分支。"
+    if summary["staged"]:
+        return "已有暂存内容，提交前核对完整暂存区，避免混入无关修改。"
+    if summary["unstaged"] or summary["untracked"]:
+        return "已有改动，编辑前先核对差异，保留其他人的工作。"
+    if summary["behind"]:
+        return "分支落后于上游，集成前先核对分支差异。"
+    if summary["ahead"]:
+        return "存在未推送提交，仅在明确授权后推送。"
+    return "工作区干净。改代码后核对差异，普通问答无需使用 Git。"
+
+
+def _binding(meta):
+    thread = meta.get("threadId") if isinstance(meta, dict) else None
+    if not isinstance(thread, str) or len(thread) > 256:
+        thread = ""
+    match = resolve_git(WORKSPACE, thread)
+    # This is a stale-view guard, not an authority to select a repository.
+    # Resolve again on every read, action preview and final confirmation.
+    identity = json.dumps([thread, str(WORKSPACE), match["selected"]]).encode()
+    return dict(match, binding="thread", scope=hashlib.sha256(identity).hexdigest())
+
+
+def _require_current(match, args, key):
+    if (not match["selected"] or args.get("scope") != match["scope"]
+            or (key and args.get(key) != match["selected"])):
+        raise ValueError("当前对话或仓库已变化，请刷新后重新预览。")
+
+
+def _git_view(match):
+    selected = match["selected"]
+    if not selected:
+        return dict(match, repos=[], actions=False, branch="", head="", ahead=0, behind=0,
+                    files=[], commits=[], guidance=_guidance(match))
+    data = get_git(WORKSPACE, selected)
+    counts = change_counts(f["status"] for f in data["files"])
+    data.update(match, repos=[selected], actions=True, guidance=_guidance(dict(data, **counts)))
+    return data
+
+
+def _agent_git(meta):
+    match = _binding(meta)
+    selected = match["selected"]
+    result = dict(selected=selected, reason=match["reason"] if selected else match["warning"])
+    if selected:
+        result.update(git_summary(WORKSPACE, selected))
+    else:
+        result["code"] = match.get("code", "pending")
+    result["guidance"] = _guidance(result)
+    return {"content": [{"type": "text", "text": json.dumps(result, ensure_ascii=False)}]}
 
 
 def limit_descriptor():
@@ -112,12 +225,27 @@ def resource(name):
 
 
 def call(name, args, meta=None):
+    if name in ("delegation_plan", "set_delegation"):
+        thread = meta.get("threadId") if isinstance(meta, dict) else None
+        tree = get_thread(thread) if isinstance(thread, str) and 0 < len(thread) <= 256 else {}
+        settings = read_settings()
+        if name == "delegation_plan":
+            advice = planner.plan(tree, settings, args)
+            return {"content": [{"type": "text", "text": json.dumps(advice, ensure_ascii=False)}]}
+        value = planner.save_choice(tree, settings, args)
+        return {"content": [{"type": "text", "text": "分工偏好"}], "_meta": {"sidebar": {"value": value}}}
+    if name == "git_context":
+        if args:
+            raise ValueError
+        return _agent_git(meta)
     if name == "set_agent_limit":
         return {"content": [{"type": "text", "text": "子代理上限"}],
                 "_meta": {"sidebar": {"value": save_settings(args)}}}
     if name == "git_action":
         try:
-            data = operate(WORKSPACE,args,(meta or {}).get("threadId"))
+            match = _binding(meta)
+            _require_current(match, args, None if "ticket" in args else "repo")
+            data = operate(WORKSPACE, args, match["scope"])
         except ValueError as error:
             data = {"error":str(error)}
         return {"content":[{"type":"text","text":"Git"}],"_meta":{"sidebar":{"value":data}}}
@@ -143,6 +271,7 @@ def call(name, args, meta=None):
         data = get_thread((meta or {}).get("threadId"), agent, **({"before": before} if before else {}))
         if not before:
             data["agentLimit"] = read_settings()
+            data["delegation"] = planner.panel_state(data, data["agentLimit"])
         if "kind" not in args:
             # Old embedded cards know only five labels. Keep their dots readable.
             for node in data["nodes"]:
@@ -152,10 +281,12 @@ def call(name, args, meta=None):
                     "stopped":"error", "unavailable":"error",
                 }.get(node["status"], node["status"])
     elif kind == "git":
-        data = get_git(WORKSPACE, selected)
-        data["actions"] = True
+        # Ignore a cached picker ID from earlier versions of the native panel.
+        data = _git_view(_binding(meta))
     else:
-        data = get_diff(WORKSPACE, selected, path)
+        match = _binding(meta)
+        _require_current(match, args, "id")
+        data = get_diff(WORKSPACE, match["selected"], path)
     return {"content": [{"type": "text", "text": VIEWS[name][0]}],
             "_meta": {"sidebar": {"kind": kind, "value": data, "revision": view_revision()}}}
 
@@ -165,11 +296,13 @@ def dispatch(method, params):
         version = params.get("protocolVersion")
         return {"protocolVersion": version if version in ("2024-11-05", "2025-03-26", "2025-06-18", "2025-11-25") else "2025-11-25",
                 "serverInfo": {"name": "better-sidebar", "version": VERSION},
+                "instructions": PLAN_USAGE + GIT_USAGE,
                 "capabilities": {"tools": {}, "resources": {}}}
     if method == "ping":
         return {}
     if method == "tools/list":
-        return {"tools": [descriptor(name) for name in VIEWS]+[write_descriptor(), limit_descriptor()]}
+        return {"tools": [descriptor(name) for name in VIEWS]+[
+            write_descriptor(), limit_descriptor(), git_context_descriptor(), plan_descriptor(), choice_descriptor()]}
     if method == "resources/list":
         return {"resources": [{"uri": uri(name), "name": values[0], "mimeType": MIME}
                               for name, values in VIEWS.items()]}

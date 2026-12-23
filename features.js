@@ -165,6 +165,10 @@
     }
     return [...rows,tail]
   }
+  function elapsed(seconds){
+    const parts=[Math.floor(seconds/3600),Math.floor(seconds/60)%60,seconds%60]
+    return parts.slice(seconds<3600?1:0).map(x=>String(x).padStart(2,'0')).join(':')
+  }
   function clocks(){
     const lookup=new Map((sessions?.nodes||lastNodes).map(n=>[n.id,n]))
     for(const el of document.querySelectorAll('[data-clock]')){
@@ -172,9 +176,7 @@
       if(!n?.started)continue
       if(['pending','unavailable','unknown'].includes(n.status)){el.textContent='';continue}
       const end=isActive(n)?Date.now()/1000:n.completed||n.updated
-      const duration=Math.max(0,Math.floor(end-n.started))
-      const formatted=[Math.floor(duration/3600),Math.floor(duration/60)%60,duration%60].map(x=>String(x).padStart(2,'0'))
-      el.textContent=formatted.slice(duration<3600?1:0).join(':')
+      el.textContent=elapsed(Math.max(0,Math.floor(end-n.started)))
     }
   }
   const clockTimer=setInterval(clocks,1000)
@@ -303,6 +305,10 @@
     const id=nodes[0]?.id||''
     if(root!==id){
       root=id
+      savingPlan=null
+      planError=''
+      $('smartDelegation').open=false
+      $('recentUsage').open=false
       fitAll=false
       moved.clear()
       active=null
@@ -468,19 +474,135 @@
   const ceiling=10,initialDefault=5
   const allowed=n=>Number.isInteger(n)&&n>=1&&n<=ceiling
   const globalDefault=limit=>allowed(limit?.default)?limit.default:initialDefault
+  const modes={save:'节省',balanced:'均衡',speed:'性能'}
+  const modeButtons={save:$('modeSave'),balanced:$('modeBalanced'),speed:$('modeSpeed')}
+  let savingPlan=null,planError=''
+  const canSync=()=>!!sessions?.delegation&&typeof nativePanel?.setDelegation==='function'
+  function chatMode(){
+    const plan=sessions?.delegation
+    const mode=(!plan?.saved&&readOption('mode',root))||plan?.mode
+    return Object.hasOwn(modes,mode)?mode:'balanced'
+  }
   function chatLimit(id){
-    const value=Number(readOption('limit',id))
+    const plan=sessions?.selected===id?sessions.delegation:null
+    const value=plan?.saved?plan.limit:Number(readOption('limit',id))
     return allowed(value)?value:null
   }
   function allocation(){
     const personal=chatLimit(root)
-    const max=personal??globalDefault(sessions?.agentLimit)
+    const reported=sessions?.delegation?.max
+    const max=personal??(allowed(reported)?reported:globalDefault(sessions?.agentLimit))
     return {label:(personal?'对话 ':'默认 ')+max+' · 最高 '+ceiling,max}
+  }
+  function needsSync(){
+    return canSync()&&!sessions.delegation.saved&&(chatLimit(root)!==null||chatMode()!=='balanced')
+  }
+  // Keep only observed counts while a turn is in flight. A missing assessment
+  // means the tool was not observed, not that the user delegated by hand.
+  const observations=new Map()
+  const validKey=k=>typeof k==='string'&&/^[A-Za-z0-9_.-]{1,128}$/.test(k)
+  const validCount=n=>Number.isSafeInteger(n)&&n>=0
+  function usageHistory(raw){
+    try{
+      const rows=JSON.parse(raw)
+      if(!Array.isArray(rows))return []
+      return rows.filter(r=>validKey(r?.turnKey)&&[r.duration,r.peak,r.main,r.agents].every(validCount)
+        &&typeof r.partial==='boolean'&&typeof r.assessed==='boolean'&&Object.keys(r).length===7).slice(0,8)
+    }catch{return []}
+  }
+  function renderHistory(){
+    const {turnKey,usage,nodes,delegation}=sessions
+    const main=nodes[0],raw=readOption('usage',root)
+    let rows=usageHistory(raw)
+    if(main?.id===root&&validKey(turnKey)&&usage&&[usage.main,usage.agents].every(validCount)){
+      let seen=observations.get(root)
+      if(seen?.turnKey!==turnKey){
+        seen={turnKey,peak:0,assessed:false}
+        observations.set(root,seen)
+      }
+      seen.assessed||=allowed(delegation?.count)||delegation?.count===0
+      const old=rows.find(r=>r.turnKey===turnKey)
+      if(!old)seen.peak=Math.max(seen.peak,nodes.filter(n=>n.parent&&isActive(n)).length)
+      if((settled(main)||main.status==='error')&&validCount(main.started)&&main.started>0&&
+          validCount(main.completed)&&main.completed>=main.started&&validCount(usage.total)&&usage.total===usage.main+usage.agents){
+        const record={turnKey,duration:main.completed-main.started,peak:Math.max(old?.peak||0,seen.peak),
+          main:usage.main,agents:usage.agents,partial:usage.partial!==false,assessed:seen.assessed||!!old?.assessed}
+        // The index can catch up after completion. Update the same row without
+        // letting an older snapshot reduce its counters or change the order.
+        if(!old)rows=[record,...rows].slice(0,8)
+        else if(record.main>=old.main&&record.agents>=old.agents)Object.assign(old,record)
+        const next=JSON.stringify(rows)
+        if(next!==raw)storeOption('usage',root,next)
+      }
+    }
+    $('recentUsage').hidden=!rows.length
+    $('recentUsageCount').textContent=rows.length+' 轮'
+    put('usageRows',rows.map(r=>`<li>${elapsed(r.duration)} · 观测峰值 ${r.peak} · ${r.assessed?'已评估':'未见评估'}
+      <small>${r.partial?'<span>自监测起</span> · ':''}主 +${fmt(r.main)} · 子 +${fmt(r.agents)} · 合计 +${fmt(r.main+r.agents)} Tokens</small></li>`).join(''))
+  }
+  function renderDelegation(){
+    const panel=$('smartDelegation')
+    panel.hidden=!root||sessions?.selected!==root
+    if(panel.hidden)return
+    const plan=sessions.delegation,mode=chatMode(),local=needsSync()
+    const count=local?null:plan?.count
+    $('delegationMode').textContent=modes[mode]
+    $('delegationCount').textContent=local?'待同步':allowed(count)||count===0?'建议 '+count+' 个':'待评估'
+    $('delegationParallel').textContent=!local&&plan?.parallelism?'并行性'+plan.parallelism:''
+    $('delegationReason').textContent=local?'':plan?.reason||'等待主代理评估本轮任务。建议人数包含已在工作的子代理。'
+    for(const [key,el] of Object.entries(modeButtons)){
+      el.setAttribute('aria-pressed',String(key===mode))
+      el.disabled=!!savingPlan
+    }
+    const usage=sessions.usage
+    $('delegationUsage').textContent=usage&&[usage.main,usage.agents,usage.total].every(Number.isFinite)
+      ?(usage.partial?'自监测起':'本轮')+' · 主 +'+fmt(usage.main)+' · 子 +'+fmt(usage.agents)+' · 合计 +'+fmt(usage.total)+' Tokens'
+      :'暂无本轮 Token 统计'
+    renderHistory()
+    const message=planError||(savingPlan?'正在同步…':!canSync()?'仅本地生效。请在 MCP 设置里重载 better_sidebar 以同步给主代理。':
+      local?'沿用本地偏好。点击模式或保存本对话上限后同步。':'')
+    $('delegationNotice').textContent=message
+    $('delegationNotice').hidden=!message
+  }
+  // Existing browser-only preferences are migrated only by an explicit save.
+  async function savePlan(mode,limit){
+    if(savingPlan||!root||sessions?.selected!==root||document.hidden)return false
+    const token=savingPlan={id:root}
+    const current=()=>savingPlan===token&&root===token.id&&sessions?.selected===root&&!document.hidden
+    planError=''
+    renderDelegation()
+    const remote=canSync()
+    try{
+      if(remote){
+        const plan=await nativePanel.setDelegation(root,mode,limit)
+        if(!current())return false
+        if(plan?.mode!==mode||plan.limit!==limit||plan.saved!==true)throw Error('保存结果未确认，请刷新核实。')
+        sessions.delegation=plan
+      }
+      const stored=storeOption('limit',root,limit===null?null:String(limit))
+      const modeStored=storeOption('mode',root,mode==='balanced'?null:mode)
+      if(!remote&&(!stored||!modeStored))planError='本地存储不可用，仅本次打开有效。'
+      return true
+    }catch(error){
+      if(current())planError='同步失败。'+error.message
+      return false
+    }finally{
+      if(savingPlan===token){
+        savingPlan=null
+        renderLimit()
+        if(remote&&!planError)refresh()
+      }
+    }
+  }
+  for(const [mode,el] of Object.entries(modeButtons)){
+    el.onclick=()=>savePlan(mode,chatLimit(root))
   }
   function renderLimit(){
     $('limitLabel').textContent=allocation().label
+    renderDelegation()
+    $('agentLimit').disabled=!!savingPlan
     if(box.open&&box.dataset.mode==='limit')refreshLimitEditor?.(sessions?.agentLimit)
-    if(box.open&&box.dataset.mode==='agent'&&$('orderPrompt'))$('orderPrompt').textContent=assignPrompt()
+    if(box.open&&box.dataset.mode==='agent'&&$('orderPrompt'))updateEstimate()
   }
   $('agentLimit').onclick=()=>{
     if(nativePanel?.tab!=='agents')return
@@ -509,8 +631,8 @@
     const sync=()=>{
       const value=draft()
       const persist=!chat&&hasPreference()&&remember.checked
-      const changed=chat?original!==value:
-        value!==currentDefault()||limit?.value!==ceiling||
+      const changed=chat?original!==value||needsSync():
+        persist||value!==currentDefault()||limit?.value!==ceiling||
         (hasPreference()&&limit.preference.value!==(persist?value:null))
       const locked=busy||(!chat&&!supported())
       input.disabled=locked
@@ -525,12 +647,12 @@
       save.textContent=busy?'保存中…':persist?'保存并记住':'保存'
     }
     const describe=()=>{
-      $('limitCaption').textContent=chat?'本对话的子代理数':'未单独设置的对话'
+      $('limitCaption').textContent=chat?'本对话的子代理上限':'未单独设置的对话'
       reset.textContent=chat?'跟随全局默认（'+currentDefault()+' 个）':'恢复默认（'+initialDefault+' 个）'
       $('rememberRow').hidden=chat||!hasPreference()||!supported()
       $('limitHelp').textContent=chat
-        ?'只影响本对话从侧栏分派的任务，可高于或低于全局默认值。'
-        :'只影响跟随默认值的对话。单独设置的数量保持不变。'+(hasPreference()?'勾选后会同步更新 '+limit.preference.file+' 中的分工偏好。':'')
+        ?(canSync()?'保存后主代理可读取本对话的偏好。':'仅用于本地侧栏分派。')+'上限可高于或低于全局默认值，实际按需分工。'
+        :'只影响跟随默认值的对话。单独设置的数量保持不变。'+(hasPreference()?'勾选并保存可更新 '+limit.preference.file+' 中的分工偏好，数量不变时也可更新。':'')
       let warning=''
       if(!chat&&!supported())warning=limit?.error||'请在 MCP 设置中重载 better_sidebar 后修改全局默认。当前对话可直接设置。'
       else if(!chat&&limit.preference?.error)warning=limit.preference.error
@@ -579,10 +701,19 @@
       if(chat){
         if(!id||sessions?.selected!==id||chatLimit(id)!==original)
           throw Error('对话设置已变化，请重新打开弹窗。')
-        const stored=storeOption('limit',id,follow?null:String(value))
-        box.close()
-        showTree()
-        deliveryNotice((follow?'已跟随全局默认，当前为 '+currentDefault()+' 个。':'已为本对话保存 '+value+' 个，其他对话不变。')+(stored?'':'本地存储不可用，仅本次打开有效。'))
+        busy=true
+        sync()
+        try{
+          const saved=await savePlan(chatMode(),value)
+          if(!current())return
+          if(!saved)throw Error(planError||'同步失败，请刷新后重试。')
+          box.close()
+          showTree()
+          deliveryNotice((follow?'已跟随全局默认，当前为 '+currentDefault()+' 个。':'已为本对话保存 '+value+' 个，其他对话不变。')+planError)
+        }finally{
+          busy=false
+          if(current())sync()
+        }
         return
       }
       if(!supported())return
@@ -594,6 +725,7 @@
         const result=await nativePanel.setAgentLimit(limit.value,ceiling,settings)
         if(!current())return
         sessions.agentLimit=result
+        if(sessions.delegation&&chatLimit(id)===null)sessions.delegation.max=result.default
         box.close()
         showTree()
         deliveryNotice('全局默认已设为 '+value+' 个，最高仍为 10 个。'+(result.warning||''))
@@ -618,7 +750,39 @@
     choose(chat)
   }
   const orders={assign:'分派任务',message:'发送消息',follow:'追加任务',stop:'请求停止'}
-  const assignPrompt=()=>'请在当前对话中按需分工，最多同时使用 '+allocation().max+' 个子代理（主代理不占名额）。优先复用合适的空闲代理，独立任务充足且并行能提效时优先用足名额，简单任务无需凑数。以实际可用名额和用户本轮要求为准。'
+  function assignPrompt(){
+    return '请按'+modes[chatMode()]+'模式先评估独立任务、并行收益与上下文成本。'+
+      (canSync()?'复杂任务先用 delegation_plan 评估。':'')+
+      '用户本轮明确人数优先，否则最多同时使用 '+allocation().max+' 个子代理（含活跃子代理，主代理不占名额）。'+
+      '在上限和可用名额内选能提效的最少人数，简单或串行任务由主代理完成。优先复用空闲代理，只传必要上下文，避免重复工作，简短汇报结果。'
+  }
+  // Local drafting aid only. The main agent evaluates the actual dependencies.
+  function draftEstimate(text){
+    if(!text)return '输入任务后在本地预估分工。'
+    if(/(?:不要|不用|无需|禁止|不使用|不开)(?:使用|调用|开)?(?:子代理|分工)|主代理独立完成/.test(text))
+      return '建议 0 个 · 按要求由主代理完成'
+    const request=text.match(/(\d+|[零一二两三四五六七八九十])\s*[个名位]?\s*(?:子代理|sub[ -]?agents?)/i)
+    let maximum=allocation().max
+    if(request){
+      const digits='零一二三四五六七八九十'
+      const value=request[1].replace('两','二')
+      const number=digits.includes(value)?digits.indexOf(value):Number(value)
+      if(!/(最多|至多|上限|不超过|不多于|up to|at most)[^，。；\n]{0,8}$/i.test(text.slice(0,request.index)))
+        return '建议 '+Math.min(number,ceiling)+' 个 · '+(number>ceiling?'已达全局上限':'按本轮指定人数')
+      maximum=Math.min(maximum,number)
+    }
+    if(/串行|按顺序|依次|高度重叠|修改同一文件|错别字/.test(text))return '建议 0 个 · 适合主代理直接完成'
+    const items=text.split(/\n|[、；;]|以及|同时|与|和|\band\b/i).filter(s=>s.trim().length>1).length
+    const mode=chatMode(),large=items>=5
+    const cap=large?(mode==='save'?2:ceiling):{save:1,balanced:2,speed:4}[mode]
+    let count=Math.min(cap,maximum,Math.max(0,items-1))
+    if(mode!=='speed'&&/部分重叠|相互依赖/.test(text))count=Math.floor(count/2)
+    return '建议 '+count+' 个 · '+(count?'按可分项预估，主代理负责一项':'暂未识别出可并行的独立分项')
+  }
+  function updateEstimate(){
+    $('orderPrompt').textContent=assignPrompt()
+    $('orderHint').textContent=draftEstimate($('orderText').value?.trim())
+  }
   function compose(kind,targetId=focusedAgent){
     const n=sessions?.nodes.find(node=>node.id===(kind==='assign'?root:targetId))
     if(!n||!root||sessions.selected!==root)return
@@ -629,12 +793,20 @@
     const current=()=>gen===operation&&box.open&&root===context&&sessions?.selected===context
     const prompt=kind==='assign'?assignPrompt():
       `请仅对当前对话中路径为 ${n.path}、名称为 ${n.name} 的子代理${kind==='stop'?'停止其当前任务，保留已完成的修改并报告状态。':kind==='follow'?'追加以下任务：':'转达以下消息：'}`
-    open('agent',orders[kind],`<small>目标 · ${esc(target)}</small><p${kind==='assign'?' id="orderPrompt"':''}>${esc(prompt)}</p>`+
+    open('agent',orders[kind],`<small>目标 · ${esc(target)}</small>`+
+      (kind==='assign'?`<details class="orderRules"><summary>随任务发送的分工规则</summary><p id="orderPrompt">${esc(prompt)}</p></details>`:`<p>${esc(prompt)}</p>`)+
       (kind==='stop'?'':'<textarea id="orderText" maxlength="3500" rows="5" placeholder="输入具体要求…" aria-label="指令内容"></textarea>')+
+      (kind==='assign'?'<small id="orderHint" role="status"></small>':'')+
       '<small>主对话忙时会排队。想立即引导本轮，请复制指令后在主输入框使用单次引导快捷键。</small>')
     const input=$('orderText')
     let manualCopy,unconfirmed=false
-    if(input)input.oninput=()=>{manualCopy?.remove();manualCopy=null;note.textContent=''}
+    if(kind==='assign')updateEstimate()
+    if(input)input.oninput=()=>{
+      manualCopy?.remove()
+      manualCopy=null
+      note.textContent=''
+      if(kind==='assign')updateEstimate()
+    }
     const text=()=>{
       if(!current()||!sessions.nodes.some(v=>v.id===n.id))throw Error('对话已改变，请重新选择目标。')
       const body=input?.value.trim()
@@ -705,9 +877,17 @@
     if(data.error||(!data.ticket&&!data.message))throw Error(data.error||'未收到操作结果，先刷新仓库状态。')
     return data
   }
+  function resetGit(){
+    if(box.dataset.mode!=='git')return
+    ++operation
+    box.close()
+    $('actionTitle').textContent=note.textContent=''
+    content.replaceChildren()
+    $('actionButtons').replaceChildren()
+  }
   function gitControls(browse,changes){
     $('gitBar').hidden=browse||!git?.selected
-    if(browse||!git?.selected)return
+    if(browse||!git?.selected)return put('gitBar','')
     const staged=changes.filter(f=>![' ','?'].includes(f.status[0])).length
     const detached=git.branch==='HEAD'
     put('gitBar',git.actions?`<div class="actionRow">
@@ -736,24 +916,27 @@
     $('detail').prepend(bar)
   }
   async function change(action,path=''){
-    const selected=repo
+    if(!repo||!git?.actions)return
+    const selected=repo,scope=git.scope
     const gen=++operation
+    const current=()=>gen===operation&&box.open&&repo===selected&&git?.scope===scope
     const preview=async()=>{
+      if(!current())return
       const message=$('subject')?.value.trim()||''
       if(action==='commit'&&!message)throw Error('请填写提交说明。')
       note.textContent='正在核对仓库…'
       const result=await gitRequest({action,repo:selected,path,message})
-      if(gen!==operation||!box.open)return
+      if(!current())return
       open('git',result.title,`<div class="reviewText">${esc(result.description)}</div>`+
         (result.patch?`<details ${action==='restore'?'open':''}><summary>当前文件差异</summary><pre>${esc(result.patch)}</pre></details>`:''))
       button('取消',()=>box.close())
       button('确认'+result.title,async el=>{
-        if(repo!==selected)throw Error('仓库已切换，请重新预览。')
+        if(!current())return
         el.hidden=true
         note.textContent='正在执行，请勿重复操作…'
         try{
           const done=await gitRequest({ticket:result.ticket})
-          if(gen!==operation)return
+          if(!current())return
           open('git',result.title,`<div class="reviewText plus">${esc(done.message)}</div>`)
           button('完成',()=>box.close(),true)
           document.querySelector('dialog').close()
@@ -766,7 +949,7 @@
       $('subject').focus()
     }else{
       open('git','操作预览','')
-      try{await preview()}catch(e){if(gen===operation)note.textContent=e.message}
+      try{await preview()}catch(e){if(current())note.textContent=e.message}
     }
   }
   document.addEventListener('click',e=>{
@@ -775,7 +958,7 @@
     if(d?.foldAgent)foldOne(d.foldAgent)
     if(d?.change)change(d.change,d.path)
   })
-  window.sidebarFeatures={draw,project,canFold,gitControls,fileActions,
+  window.sidebarFeatures={draw,project,canFold,gitControls,fileActions,resetGit,
     dispose(){clearNotice();clearInterval(clockTimer);resizer.disconnect()}}
   render()
 })()

@@ -6,7 +6,7 @@ import unittest
 from unittest.mock import patch
 
 from agent_limit import KEY, MAX_VALUE, read_limit, save_limit, read_settings, save_settings
-from delegation import _v2_block
+from delegation import _v2_block, _v3_block
 import panels
 
 
@@ -76,7 +76,7 @@ class AgentLimit(unittest.TestCase):
             self.assertEqual(self.path.read_bytes(), raw.replace("= 5 ", "= 10 ").encode())
             rules = self.rules.read_bytes()
             self.assertTrue(rules.startswith(original))
-            self.assertIn(b"v3 default=", rules)
+            self.assertIn(b"v4 default=", rules)
             self.assertIn("全局并发上限为 10 个子代理".encode(), rules)
             self.assertIn(f"默认最多同时使用 {default} 个子代理".encode(), rules)
 
@@ -207,13 +207,18 @@ class AgentLimit(unittest.TestCase):
     def test_explicit_remember_upgrades_legacy_even_with_same_cap(self):
         self.save(None, 10)
         config = self.path.read_bytes()
-        self.rules.write_bytes(_v2_block(10, "\n").encode())
-        state = read_settings()
-        self.assertEqual(state, {"value": 10, "default": 5,
-                                 "preference": {"file": "AGENTS.md", "value": 5}})
-        self.assertEqual(self.save_default(5, remember=True), state)
-        self.assertEqual(self.path.read_bytes(), config)
-        self.assertIn(b"v3 default=5", self.rules.read_bytes())
+        for template in (_v2_block(10, "\n"), _v3_block(5, "\n")):
+            with self.subTest(header=template.splitlines()[0]):
+                self.rules.write_bytes(template.encode())
+                state = read_settings()
+                self.assertEqual(state, {"value": 10, "default": 5,
+                                         "preference": {"file": "AGENTS.md", "value": 5}})
+                self.assertEqual(self.save_default(5), state)
+                self.assertEqual(self.rules.read_bytes(), template.encode())
+                self.assertEqual(self.save_default(5, remember=True), state)
+                self.assertEqual(self.path.read_bytes(), config)
+                self.assertIn(b"v4 default=5", self.rules.read_bytes())
+                self.assertIn(b"delegation_plan", self.rules.read_bytes())
 
     def test_configuration_drift_does_not_replace_the_default_or_trigger_a_write(self):
         state = self.save_default(8, remember=True)

@@ -33,10 +33,14 @@
       post({id,method,params})
     })
   }
-  let initial
+  let gitRead=0, gitScope='', gitRepo=''
+  function currentScope(repo){
+    if(tab!=='git'||!gitScope||repo!==gitRepo)
+      throw Error('当前对话尚未匹配此仓库，请刷新 Git 面板。')
+    return gitScope
+  }
   window.addEventListener('message',({source,data})=>{
     if(source!==parent||data?.jsonrpc!=='2.0')return
-    if(tab==='git'&&data.method==='ui/notifications/tool-result')initial=data.params
     const p=pending.get(data.id)
     if(!p||data.method)return
     clearTimeout(p.timeout)
@@ -47,7 +51,7 @@
   let handshake=window.sidebarSequence?Promise.resolve():null
   function ready(){
     if(!handshake)handshake=rpc('ui/initialize',{
-      appInfo:{name:'Better Sidebar',version:'2.3.1'},
+      appInfo:{name:'Better Sidebar',version:'2.4.0'},
       appCapabilities:{},protocolVersion:'2026-01-26'
     }).then(()=>{
       post({method:'ui/notifications/initialized'})
@@ -121,6 +125,17 @@
     try{await ready()}catch(error){throw Object.assign(error,{notSent:true})}
     const result=await rpc('ui/message',{role:'user',content:[{type:'text',text}]})
     if(result?.isError)throw Object.assign(Error('客户端未接受请求'),{notSent:true})
+  },async setDelegation(thread,mode,limit){
+    if(tab!=='agents')throw Error('请在子代理面板设置分工模式。')
+    await ready()
+    const uncertain='分工设置未确认，请刷新后核对。'
+    let result
+    try{result=await rpc('tools/call',{name:'set_delegation',arguments:{thread,mode,limit}})}
+    catch(error){throw error.notSent?error:Error(uncertain)}
+    const data=(result?._meta?.sidebar||result?.structuredContent?.sidebar)?.value
+    if(data?.error)throw Error(data.error)
+    if(result?.isError||data?.saved!==true||data.mode!==mode||data.limit!==limit)throw Error(uncertain)
+    return data
   },async setAgentLimit(expected,value,guidance={}){
     if(tab!=='agents')throw Error('请在子代理面板修改默认数量。')
     await ready()
@@ -133,13 +148,16 @@
     if(result?.isError||data?.value!==value||data?.default!==guidance.default)throw Error(uncertain)
     return data
   },async operate(args){
+    const scope=currentScope(args.ticket?gitRepo:args.repo)
     await ready()
+    if(scope!==gitScope)throw Error('仓库已变化，请重新预览。')
     let result
-    try{result=await rpc('tools/call',{name:'git_action',arguments:args})}
+    try{result=await rpc('tools/call',{name:'git_action',arguments:{...args,scope}})}
     catch(error){
       if(error.transient)throw Error('连接已中断，Git 操作结果未确认。请先核实仓库状态。')
       throw error
     }
+    if(scope!==gitScope)throw Error('当前对话已变化，请回原仓库核实操作结果。')
     const data=(result?._meta?.sidebar||result?.structuredContent?.sidebar)?.value
     if(!data||result.isError)throw Error('Git 操作未确认，请检查服务和仓库状态。')
     return data
@@ -155,15 +173,40 @@
       revision=payload.revision||''
       return value
     }
-    let result=initial
-    initial=null
-    let payload=result?._meta?.sidebar||result?.structuredContent?.sidebar
-    if(!payload||payload.kind!==kind||path||(id&&id!==payload.value?.selected)){
-      result=await readTool({kind,id,path})
-      payload=result?._meta?.sidebar||result?.structuredContent?.sidebar
+    if(kind==='diff'){
+      const scope=currentScope(id)
+      const result=await readTool({kind,id,path,scope})
+      const payload=result?._meta?.sidebar||result?.structuredContent?.sidebar
+      if(scope!==gitScope||result?.isError||payload?.kind!==kind||typeof payload.value!=='string')
+        throw Error('无法核对当前仓库或文件，请刷新后重新预览。')
+      return payload.value
     }
-    if(!payload||result.isError)throw Error('面板读取失败，请检查会话或仓库。')
-    revision=payload.revision||''
-    return payload.value
+    const generation=++gitRead
+    try{
+      const result=await readTool({kind:'git'})
+      if(generation!==gitRead)throw Error('已忽略过期的 Git 数据。')
+      const payload=result?._meta?.sidebar||result?.structuredContent?.sidebar
+      if(result?.isError||payload?.kind!=='git')throw Error('Git 读取失败，请检查服务和仓库。')
+      const value=payload.value
+      // Older workers serve the new UI from disk, but their repository picker
+      // can return a different project's data. Never render or reuse that data.
+      if(value?.binding===undefined&&Array.isArray(value?.repos)&&typeof value.selected==='string'){
+        gitRepo=gitScope=''
+        revision=payload.revision||''
+        return {code:'legacy',selected:'',repos:[],files:[],commits:[],actions:false,
+          warning:'此对话仍连接旧版服务。请在 Codex 设置 → MCP 中重新加载 better_sidebar，再打开 Git 面板。',
+          guidance:'旧服务无法识别当前对话，已暂停显示仓库和执行 Git 操作。'}
+      }
+      if(value?.binding!=='thread'||typeof value.selected!=='string'||
+          (value.selected&&(!value.scope||typeof value.scope!=='string')))
+        throw Error('Git 服务返回的数据不完整，请刷新后重试。')
+      gitRepo=value.selected
+      gitScope=gitRepo?value.scope:''
+      revision=payload.revision||''
+      return value
+    }catch(error){
+      if(generation===gitRead)gitRepo=gitScope=revision=''
+      throw error
+    }
   }}
 })()

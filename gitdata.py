@@ -103,6 +103,34 @@ def _history(repo: Path) -> list[dict]:
             for oid, parents, ts, author, subject in zip(*[parts] * 5)]
 
 
+def _branch(fields):
+    ahead, behind = fields.get("ab", "+0 -0").split()
+    return dict(branch="HEAD" if fields["head"] == "(detached)" else fields["head"],
+                ahead=int(ahead), behind=abs(int(behind)))
+
+
+def git_summary(workspace: Path, selected: str) -> dict:
+    """A model-facing status check never needs log messages, diffs or file contents."""
+    repo = _repos(workspace).get(selected)
+    if not repo:
+        raise ValueError("当前对话的仓库已不可用。")
+    fields, files = _status(repo)
+    return dict(selected=selected, **_branch(fields), **change_counts(files.values()))
+
+
+def change_counts(statuses):
+    counts = dict(staged=0, unstaged=0, untracked=0, conflicts=0)
+    for xy in statuses:
+        if xy in ("DD", "AU", "UD", "UA", "DU", "AA", "UU"):
+            counts["conflicts"] += 1
+        elif xy == "??":
+            counts["untracked"] += 1
+        else:
+            counts["staged"] += int(xy[0] != " ")
+            counts["unstaged"] += int(xy[1] != " ")
+    return counts
+
+
 def get_git(workspace: Path, selected: str = "") -> dict:
     repos = _repos(workspace)
     selected = selected or next(iter(repos), "")
@@ -114,9 +142,7 @@ def get_git(workspace: Path, selected: str = "") -> dict:
         return result
     repo = repos[selected]
     fields, files = _status(repo)
-    result["branch"] = "HEAD" if fields["head"] == "(detached)" else fields["head"]
-    ahead, behind = fields.get("ab", "+0 -0").split()
-    result.update(ahead=int(ahead), behind=abs(int(behind)))
+    result.update(_branch(fields))
     if fields["oid"] != "(initial)":
         result["commits"] = _history(repo)
         result["head"] = result["commits"][0]["id"]

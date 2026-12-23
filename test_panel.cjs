@@ -13,14 +13,38 @@ function bridge(respond, panel='agents'){
   const parent={postMessage(request){
     if(!request.id)return
     calls.push(request)
-    const response=respond(request,calls.length)
-    queueMicrotask(()=>window.receive({source:parent,data:{jsonrpc:'2.0',id:request.id,...response}}))
+    Promise.resolve(respond(request,calls.length)).then(response=>
+      window.receive({source:parent,data:{jsonrpc:'2.0',id:request.id,...response}}))
   }}
   vm.runInNewContext(source,{
     window,parent,document:{body:{dataset:{panel}},hidden:false},
     setTimeout(fn,ms){return setTimeout(fn,ms<2000?0:ms)},clearTimeout
   })
-  return {api:window.sidebarPanel,calls}
+  const notify=params=>window.receive({source:parent,data:{jsonrpc:'2.0',method:'ui/notifications/tool-result',params}})
+  return {api:window.sidebarPanel,calls,notify}
+}
+
+const gitSnapshot=(scope='opaque')=>({
+  binding:'thread',scope,repos:['demo'],selected:'demo',branch:'main',files:[],commits:[],
+  actions:true,reason:'本对话最近操作的仓库',guidance:'查看当前对话的仓库'
+})
+const unboundGit=()=>({
+  binding:'thread',scope:'unbound',repos:[],selected:'',branch:'',files:[],commits:[],
+  actions:false,reason:'',warning:'当前对话没有仓库'
+})
+const gitResult=(value,kind='git')=>({_meta:{sidebar:{kind,value}}})
+function gitBridge(reply){
+  return bridge(req=>req.method==='ui/initialize'?{result:{}}:reply(req.params.arguments),'git')
+}
+function toolCalls(calls){
+  return calls.filter(c=>c.method==='tools/call').map(({params})=>[params.name,{...params.arguments}])
+}
+async function assertGitBlocked(api,calls){
+  const sent=toolCalls(calls).length
+  await assert.rejects(api.read('diff','demo','a.txt'))
+  await assert.rejects(api.operate({action:'stage',repo:'demo',path:'a.txt'}))
+  await assert.rejects(api.operate({ticket:'example'}))
+  assert.equal(toolCalls(calls).length,sent)
 }
 
 test('lost handshake and dropped read recover with the original agent filter',async()=>{
@@ -43,12 +67,154 @@ test('read retries are bounded and distinguish permission errors',async()=>{
   }
 })
 
-test('writes and chat messages are never replayed',async()=>{
-  for(const panel of ['git','agents']){
-    const {api,calls}=bridge(req=>req.method==='ui/initialize'?{result:{}}:{error:closed},panel)
-    await assert.rejects(panel==='git'?api.operate({ticket:'example'}):api.message('example'))
-    assert.equal(calls.length,2)
+test('Git resolves the current thread on every read, ignoring old selections and cached tool results',async()=>{
+  let current=gitSnapshot()
+  const {api,calls,notify}=gitBridge(()=>({result:gitResult(current)}))
+  notify(gitResult({...gitSnapshot('stale'),repos:['old'],selected:'old'}))
+  const data=await api.read('git','old','')
+  assert.equal(data.selected,'demo')
+  assert.equal(data.reason,current.reason)
+  notify(gitResult(data))
+  current=unboundGit()
+  const empty=await api.read('git','demo','')
+  assert.equal(empty.selected,'')
+  assert.equal(empty.warning,current.warning)
+  assert.deepEqual(toolCalls(calls),[['show_git',{kind:'git'}],['show_git',{kind:'git'}]])
+})
+
+test('a legacy Git service shows a reload hint without exposing any workspace data',async()=>{
+  const legacy={repos:['private-repo'],selected:'private-repo',branch:'private-branch',actions:true,
+    files:[{path:'private-file'}],commits:[{subject:'private-commit'}]}
+  const {api,calls}=gitBridge(()=>({result:gitResult(legacy)}))
+  const data=await api.read('git','private-repo','')
+  assert.equal(data.code,'legacy')
+  assert.equal(data.selected,'')
+  for(const field of ['repos','files','commits'])assert.ok(Array.isArray(data[field])&&!data[field].length,field)
+  assert.equal(data.actions,false)
+  assert.match(data.warning,/重新加载|重载/)
+  assert.doesNotMatch(JSON.stringify(data),/private-/)
+  await assertGitBlocked(api,calls)
+})
+
+test('Git drops an existing scope on legacy fallback and recovers only through a fresh binding',async()=>{
+  let current=gitSnapshot('before')
+  const {api,calls}=gitBridge(args=>args.kind==='diff'
+    ?{result:gitResult('patch','diff')}:{result:gitResult(current)})
+  assert.equal((await api.read('git','','')).scope,'before')
+  current={repos:['private-repo'],selected:'private-repo',actions:true}
+  const legacy=await api.read('git','demo','')
+  assert.equal(legacy.code,'legacy')
+  assert.equal(legacy.selected,'')
+  assert.doesNotMatch(JSON.stringify(legacy),/before|private-repo/)
+  await assertGitBlocked(api,calls)
+  current=gitSnapshot('after')
+  const restored=await api.read('git','','')
+  assert.equal(restored.selected,'demo')
+  assert.equal(restored.actions,true)
+  assert.equal(await api.read('diff','demo','a.txt'),'patch')
+  assert.deepEqual(toolCalls(calls).at(-1),['show_git',{kind:'diff',id:'demo',path:'a.txt',scope:'after'}])
+})
+
+test('missing Git payloads and bound repositories without a scope remain read errors',async()=>{
+  for(const malformed of [{},gitResult({}),gitResult({binding:'thread',repos:['demo'],selected:'demo'})]){
+    let result=gitResult(gitSnapshot())
+    const {api,calls}=gitBridge(()=>({result}))
+    await api.read('git','','')
+    result=malformed
+    await assert.rejects(api.read('git','',''))
+    await assertGitBlocked(api,calls)
   }
+})
+
+test('native Git refresh distinguishes matching, legacy and malformed responses and recovers',async()=>{
+  const app=fs.readFileSync(path.join(__dirname,'app.js'),'utf8')
+  const code=app.slice(app.indexOf('function gitStatus('),app.indexOf('function switchTab('))
+  const elements={live:{},refresh:{},time:{}}
+  let current
+  const {api}=gitBridge(()=>({result:gitResult(current)}))
+  const state={
+    nativePanel:api,api:api.read,tab:'git',repo:'',git:null,epoch:0,timer:null,errors:{},
+    document:{hidden:false},$:id=>elements[id],
+    setGit(data){state.git=data;state.repo=data?.selected||''},
+    setTimeout(){},clearTimeout(){},render(){},checkUpdate(){}
+  }
+  const refresh=vm.runInNewContext(code+'\nrefresh',state)
+  async function expectStatus(value,label){
+    current=value
+    await refresh()
+    assert.equal(elements.live.textContent,label)
+    assert.equal(elements.refresh.disabled,false)
+  }
+  await expectStatus(gitSnapshot(),'实时')
+  for(const [code,label] of [['outside','超出范围'],['no_repo','无仓库'],['ambiguous','多项目'],['pending','等待匹配']]){
+    await expectStatus({...unboundGit(),code},label)
+  }
+  await expectStatus({repos:['old'],selected:'old'},'待重载')
+  assert.match(elements.live.title,/重新加载|重载/)
+  await expectStatus({},'读取异常')
+  assert.equal(state.git,null)
+  await expectStatus(gitSnapshot('restored'),'实时')
+  assert.equal(state.git.scope,'restored')
+})
+
+test('a late Git response cannot replace the newer thread scope for the same repository',async()=>{
+  let finishOld
+  const {api,calls}=gitBridge(args=>{
+    if(args.kind==='diff')return {result:gitResult('patch','diff')}
+    if(!finishOld)return new Promise(resolve=>{finishOld=resolve})
+    return {result:gitResult(gitSnapshot('new'))}
+  })
+  const old=api.read('git','demo','')
+  const fresh=await api.read('git','demo','')
+  assert.equal(fresh.scope,'new')
+  finishOld({result:gitResult(gitSnapshot('old'))})
+  await assert.rejects(old)
+  assert.equal(await api.read('diff','demo','a.txt'),'patch')
+  assert.deepEqual(toolCalls(calls).at(-1),['show_git',{kind:'diff',id:'demo',path:'a.txt',scope:'new'}])
+})
+
+test('Git diff, preview and ticket confirmation carry the latest thread scope',async()=>{
+  let scope='previous'
+  const {api,calls}=gitBridge(args=>{
+    if(args.kind==='git')return {result:gitResult(gitSnapshot(scope))}
+    if(args.kind==='diff')return {result:gitResult('patch','diff')}
+    return {result:{_meta:{sidebar:{value:args.ticket?{message:'done'}:{ticket:'example'}}}}}
+  })
+  await api.read('git','','')
+  scope='opaque'
+  await api.read('git','demo','')
+  assert.equal(await api.read('diff','demo','a.txt'),'patch')
+  const preview=await api.operate({action:'stage',repo:'demo',path:'a.txt'})
+  const done=await api.operate({ticket:preview.ticket})
+  assert.equal(done.message,'done')
+  assert.deepEqual(toolCalls(calls),[
+    ['show_git',{kind:'git'}],['show_git',{kind:'git'}],
+    ['show_git',{kind:'diff',id:'demo',path:'a.txt',scope}],
+    ['git_action',{action:'stage',repo:'demo',path:'a.txt',scope}],
+    ['git_action',{ticket:'example',scope}]
+  ])
+})
+
+test('Git diffs and actions cannot leave an unbound panel, including after losing a binding',async()=>{
+  let current=gitSnapshot()
+  const {api,calls}=gitBridge(()=>({result:gitResult(current)}))
+  await assertGitBlocked(api,calls)
+  await api.read('git','','')
+  current=unboundGit()
+  await api.read('git','demo','')
+  await assertGitBlocked(api,calls)
+})
+
+test('writes and chat messages are never replayed',async()=>{
+  const git=gitBridge(args=>args.kind==='git'?{result:gitResult(gitSnapshot())}:{error:closed})
+  await git.api.read('git','','')
+  await assert.rejects(git.api.operate({ticket:'example'}))
+  assert.deepEqual(toolCalls(git.calls),[
+    ['show_git',{kind:'git'}],['git_action',{ticket:'example',scope:'opaque'}]
+  ])
+  const chat=bridge(req=>req.method==='ui/initialize'?{result:{}}:{error:closed})
+  await assert.rejects(chat.api.message('example'))
+  assert.deepEqual(chat.calls.map(c=>c.method),['ui/initialize','ui/message'])
 })
 
 test('limit changes are app-only, carry defaults and never replay writes',async()=>{
@@ -62,6 +228,43 @@ test('limit changes are app-only, carry defaults and never replay writes',async(
   assert.deepEqual({...success.calls[1].params.arguments},{expected:5,value:10,expectedDefault:5,default:7})
   const git=bridge(()=>assert.fail('must not call from Git'),'git')
   await assert.rejects(git.api.setAgentLimit(...args),/子代理面板/)
+})
+
+function delegation(mode='balanced',limit=null,extra={}){
+  return {saved:true,mode,limit,max:limit??5,count:2,reason:'分别核对界面和服务',parallelism:'高',...extra}
+}
+
+test('only the agents panel saves a delegation mode and nullable limit for the requested thread',async()=>{
+  const {api,calls}=bridge(req=>{
+    if(req.method==='ui/initialize')return {result:{}}
+    const {mode,limit}=req.params.arguments
+    return {result:{_meta:{sidebar:{value:delegation(mode,limit)}}}}
+  })
+  const expected=[]
+  for(const [thread,mode,limit] of [['root','speed',10],['other','save',2],['root','balanced',null]]){
+    const saved=await api.setDelegation(thread,mode,limit)
+    assert.deepEqual({...saved},delegation(mode,limit))
+    expected.push(['set_delegation',{thread,mode,limit}])
+  }
+  assert.deepEqual(toolCalls(calls),expected)
+  assert.deepEqual(calls.map(r=>r.method),['ui/initialize','tools/call','tools/call','tools/call'])
+  const git=bridge(()=>({result:{}}),'git')
+  await assert.rejects(git.api.setDelegation('root','speed',10))
+  assert.equal(git.calls.length,0)
+})
+
+test('delegation errors reach the panel and an uncertain save is never replayed',async()=>{
+  for(const [reply,reason] of [
+    [{result:{_meta:{sidebar:{value:{error:'当前对话已变更'}}}}},/当前对话已变更/],
+    [{result:{_meta:{sidebar:{value:delegation('speed')}}}},/未确认/],
+    [{result:{_meta:{sidebar:{value:delegation('save',2)}}}},/未确认/],
+    [{result:{isError:true}},undefined],
+    [{error:closed},undefined]
+  ]){
+    const {api,calls}=bridge(req=>req.method==='ui/initialize'?{result:{}}:reply)
+    await assert.rejects(api.setDelegation('root','save',null),reason)
+    assert.deepEqual(toolCalls(calls),[['set_delegation',{thread:'root',mode:'save',limit:null}]])
+  }
 })
 
 test('message rejection is distinct from ambiguous delivery and never replayed',async()=>{
@@ -215,6 +418,227 @@ function limitFixture(agentLimit={value:5,default:5}){
   $('agentLimit').onclick()
   return {context,$,writes,buttons,input,box,updates,sent,storage}
 }
+
+function delegationFixture(){
+  const fixture=limitFixture({value:10,default:5})
+  const {context,box}=fixture
+  box.close()
+  const saves=[],copied=[]
+  context.navigator={clipboard:{async writeText(text){copied.push(text)}}}
+  context.nativePanel.setDelegation=async(thread,mode,limit)=>{
+    saves.push([thread,mode,limit])
+    return delegation(mode,limit)
+  }
+  function show(id,settings,usage){
+    context.sessions={selected:id,nodes:[agent(id)],agentLimit:{value:10,default:5},
+      delegation:settings,usage,tokens:98765}
+    context.showTree()
+  }
+  show('root',delegation('balanced',null,{saved:false}),{main:123,agents:456,total:579,partial:false})
+  return {...fixture,saves,copied,show}
+}
+
+test('balanced suggestions separate current-turn tokens from partial and historical usage',()=>{
+  const {$,show,saves,sent,updates}=delegationFixture()
+  assert.equal($('smartDelegation').hidden,false)
+  assert.equal($('modeBalanced')['aria-pressed'],'true')
+  assert.match($('delegationCount').textContent,/建议\s*2\s*个/)
+  assert.match($('delegationParallel').textContent,/高/)
+  assert.match($('delegationReason').textContent,/分别核对界面和服务/)
+  assert.match($('delegationUsage').textContent,/本轮.*123.*456.*579/i)
+  assert.match($('usage').textContent,/98765/)
+  show('other',delegation('save',null,{count:0,parallelism:'低',reason:'主代理即可完成'}),
+    {main:31,agents:0,total:31,partial:true})
+  assert.match($('delegationCount').textContent,/建议\s*0\s*个/)
+  assert.match($('delegationUsage').textContent,/自监测起.*31.*0.*31/)
+  assert.doesNotMatch($('delegationUsage').textContent,/本轮|579/)
+  show('new',delegation('balanced',null,{count:null,reason:'',parallelism:''}))
+  assert.match($('delegationCount').textContent,/待评估/)
+  assert.doesNotMatch($('delegationUsage').textContent||'',/31|579/)
+  assert.deepEqual([saves,sent,updates],[[],[],[]])
+})
+
+test('usage history keeps only completed per-chat observations, merging late counters and excluding text',()=>{
+  const {context,$,storage,show}=delegationFixture()
+  const key='better-sidebar.usage.root'
+  const main={...agent('root','','running'),started:100,task:'private prompt'}
+  Object.assign(context.sessions,{turnKey:'t1',nodes:[main,agent('a','root','tool'),agent('b','root','waiting'),agent('c','root')]})
+  context.showTree()
+  assert.equal($('recentUsage').hidden,true)
+  assert.equal(storage.has(key),false)
+  context.sessions.nodes=[main]
+  Object.assign(main,{status:'done',completed:163})
+  context.showTree()
+  context.showTree()
+  assert.equal($('recentUsage').hidden,false)
+  assert.deepEqual(JSON.parse(storage.get(key)),[
+    {turnKey:'t1',duration:63,peak:2,main:123,agents:456,partial:false,assessed:true}
+  ])
+  context.sessions.usage={main:124,agents:456,total:580,partial:true}
+  context.showTree()
+  assert.match($('usageRows').html,/01:03.*峰值 2.*已评估/)
+  assert.match($('usageRows').html,/自监测起.*124.*456.*580/)
+  assert.equal(JSON.parse(storage.get(key)).length,1)
+  $('recentUsage').open=true
+  show('other',delegation('speed',null))
+  assert.equal($('recentUsage').hidden,true)
+  assert.equal($('recentUsage').open,false)
+  assert.equal($('usageRows').html,'')
+  show('root',delegation('balanced',null))
+  assert.match($('usageRows').html,/580/)
+})
+
+test('usage history ignores invalid samples and keeps the last eight turns in newest-first order',()=>{
+  const {context,$,storage}=delegationFixture()
+  const key='better-sidebar.usage.root'
+  storage.set(key,'not-json')
+  const main=context.sessions.nodes[0]
+  Object.assign(main,{started:101,completed:100})
+  context.sessions.turnKey='skip'
+  context.sessions.delegation.count=null
+  context.showTree()
+  assert.equal($('recentUsage').hidden,true)
+  main.completed=102
+  context.sessions.turnKey=''
+  context.showTree()
+  assert.equal(storage.get(key),'not-json')
+  for(let i=1;i<=10;i++){
+    context.sessions.turnKey='t'+i
+    context.showTree()
+  }
+  assert.deepEqual(JSON.parse(storage.get(key)).map(r=>r.turnKey),['t10','t9','t8','t7','t6','t5','t4','t3'])
+  assert.match($('usageRows').html,/未见评估/)
+  assert.equal($('recentUsageCount').textContent,'8 轮')
+})
+
+test('switching modes, setting a chat limit and following the default sync only the current chat',async()=>{
+  const {$,saves,sent,updates,writes,input,buttons,show}=delegationFixture()
+  await $('modeSave').onclick()
+  assert.equal($('modeSave')['aria-pressed'],'true')
+  $('agentLimit').onclick()
+  input.value='8'
+  input.oninput()
+  await buttons.at(-1).onclick()
+  await $('modeSpeed').onclick()
+  assert.equal($('modeSpeed')['aria-pressed'],'true')
+  assert.equal($('modeSave')['aria-pressed'],'false')
+  show('other',delegation('balanced',2))
+  assert.equal($('modeBalanced')['aria-pressed'],'true')
+  assert.equal($('limitLabel').textContent,'对话 2 · 最高 10')
+  show('root',delegation('speed',8))
+  assert.equal($('modeSpeed')['aria-pressed'],'true')
+  assert.equal($('limitLabel').textContent,'对话 8 · 最高 10')
+  $('agentLimit').onclick()
+  $('limitDefault').onclick()
+  await buttons.at(-1).onclick()
+  assert.equal($('limitLabel').textContent,'默认 5 · 最高 10')
+  assert.deepEqual(saves,[['root','save',null],['root','save',8],['root','speed',8],['root','speed',null]])
+  assert.deepEqual([writes,sent,updates],[[],[],[]])
+})
+
+test('a late mode save cannot overwrite the next conversation or notify its composer',async()=>{
+  const {context,$,show,updates,sent}=delegationFixture()
+  let finish
+  context.nativePanel.setDelegation=()=>new Promise(resolve=>{finish=resolve})
+  const save=$('modeSpeed').onclick()
+  show('other',delegation('save',2))
+  finish(delegation('speed'))
+  await save
+  assert.equal(context.sessions.delegation.mode,'save')
+  assert.equal($('modeSave')['aria-pressed'],'true')
+  assert.equal($('limitLabel').textContent,'对话 2 · 最高 10')
+  assert.deepEqual([sent,updates],[[],[]])
+})
+
+test('a failed delegation update leaves the last confirmed mode and chat limit in place',async()=>{
+  const {context,$,show,updates,sent}=delegationFixture()
+  show('root',delegation('speed',7))
+  context.nativePanel.setDelegation=async()=>{throw Error('会话已变化')}
+  await $('modeSave').onclick()
+  assert.equal($('modeSpeed')['aria-pressed'],'true')
+  assert.equal($('modeSave').disabled,false)
+  assert.equal($('limitLabel').textContent,'对话 7 · 最高 10')
+  assert.match($('delegationNotice').textContent,/会话已变化/)
+  assert.deepEqual([sent,updates],[[],[]])
+})
+
+test('a legacy service keeps local mode changes isolated and does not send anything',async()=>{
+  const {$,show,saves,sent,updates,input,buttons}=delegationFixture()
+  show('legacy')
+  await $('modeSave').onclick()
+  $('agentLimit').onclick()
+  input.value='8'
+  input.oninput()
+  await buttons.at(-1).onclick()
+  assert.equal($('modeSave')['aria-pressed'],'true')
+  assert.match($('delegationNotice').textContent,/本地|重载/)
+  show('other')
+  assert.equal($('modeBalanced')['aria-pressed'],'true')
+  assert.equal($('limitLabel').textContent,'默认 5 · 最高 10')
+  show('legacy')
+  assert.equal($('modeSave')['aria-pressed'],'true')
+  assert.deepEqual([saves,sent,updates],[[],[],[]])
+  show('legacy',delegation('balanced',null,{saved:false}))
+  assert.equal($('modeSave')['aria-pressed'],'true')
+  assert.equal($('limitLabel').textContent,'对话 8 · 最高 10')
+  assert.deepEqual(saves,[])
+  await $('modeSave').onclick()
+  assert.deepEqual(saves,[['legacy','save',8]])
+  assert.deepEqual([sent,updates],[[],[]])
+})
+
+test('draft suggestions adapt to the preference and respect a user veto and hard cap',async()=>{
+  const {$,box,sent,updates}=delegationFixture()
+  function estimate(text){
+    $('orderText').value=text
+    $('orderText').oninput()
+    return $('orderHint').textContent
+  }
+  const work='核对界面、检查服务、更新文档、补充测试'
+  $('assign').onclick()
+  const balanced=estimate(work)
+  box.close()
+  await $('modeSave').onclick()
+  $('assign').onclick()
+  const saving=estimate(work)
+  box.close()
+  await $('modeSpeed').onclick()
+  $('assign').onclick()
+  const speed=estimate(work)
+  const count=hint=>Number(hint.match(/建议\s*(\d+)\s*个/)[1])
+  assert.ok(count(saving)<count(balanced)&&count(balanced)<count(speed))
+  assert.equal(count(estimate('不要使用子代理，'+work)),0)
+  assert.equal(count(estimate('请用 12 个子代理分别完成这些工作')),10)
+  assert.deepEqual([sent,updates],[[],[]])
+})
+
+test('copy and explicit send use the same mode, local suggestion and user instruction',async()=>{
+  const {$,buttons,copied,sent,updates}=delegationFixture()
+  await $('modeSpeed').onclick()
+  const body='请用 3 个子代理分别核对界面、服务和测试'
+  function type(text){
+    $('orderText').value=text
+    $('orderText').oninput()
+  }
+  $('assign').onclick()
+  type('修改一个错别字')
+  assert.match($('orderHint').textContent,/建议\s*0\s*个/)
+  type(body)
+  assert.match($('orderHint').textContent,/建议\s*3\s*个/)
+  assert.match($('orderPrompt').textContent,/性能/)
+  await buttons[0].onclick()
+  assert.equal(copied.length,1)
+  assert.match(copied[0],/性能/)
+  assert.match(copied[0],/最多同时使用 5 个子代理/)
+  assert.match(copied[0],/优先复用/)
+  assert.ok(copied[0].endsWith('\n'+body))
+  assert.deepEqual(sent,[])
+  $('assign').onclick()
+  type(body)
+  await buttons.at(-1).onclick()
+  assert.deepEqual(sent,copied)
+  assert.deepEqual(updates,[])
+})
 
 test('the global tab edits a default from one to ten and only writes on Save',async()=>{
   const {context,$,writes,buttons,input,box,updates,sent}=limitFixture()

@@ -5,7 +5,7 @@ from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 
-from delegation import _legacy_block, _v2_block, read_preference, set_preference
+from delegation import _legacy_block, _v2_block, _v3_block, read_preference, set_preference
 
 
 V1 = (
@@ -19,6 +19,14 @@ V2 = (
     "<!-- CodexBetterSidebar:delegation v2 limit=10 -->\n"
     "主代理请按需委派子代理。每个对话的全局并发上限为 10 个子代理，主代理不占名额。"
     "默认最多同时使用 5 个子代理。用户可以为当前对话或本次任务调高或调低分工数量，本次任务的明确要求优先。"
+    "始终遵守全局上限、实际权限和可用名额。优先复用有相关上下文的空闲子代理。"
+    "按互不冲突的独立工作项分工，独立任务充足且并行能提效时优先用足所选名额，简单任务无需凑数。\n"
+    "<!-- /CodexBetterSidebar:delegation -->\n"
+)
+V3 = (
+    "<!-- CodexBetterSidebar:delegation v3 default=5 -->\n"
+    "主代理请按需委派子代理。每个对话的全局并发上限为 10 个子代理，主代理不占名额。"
+    "未单独指定时，默认最多同时使用 5 个子代理。用户可以为当前对话或本次任务调高或调低分工数量，本次任务的明确要求优先。"
     "始终遵守全局上限、实际权限和可用名额。优先复用有相关上下文的空闲子代理。"
     "按互不冲突的独立工作项分工，独立任务充足且并行能提效时优先用足所选名额，简单任务无需凑数。\n"
     "<!-- /CodexBetterSidebar:delegation -->\n"
@@ -58,17 +66,27 @@ class Delegation(unittest.TestCase):
         for default in range(1, 11):
             self.change(default)
             text = self.base.read_text(encoding="utf8")
-            self.assertIn(f"v3 default={default} ", text)
+            self.assertIn(f"v4 default={default} ", text)
             self.assertIn("全局并发上限为 10 个子代理", text)
             self.assertIn(f"默认最多同时使用 {default} 个子代理", text)
             self.assertIn("当前对话或本次任务", text)
             self.assertIn("实际权限和可用名额", text)
 
+    def test_smart_delegation_defaults_to_balanced_and_allows_solo_work(self):
+        self.change(5)
+        text = self.base.read_text(encoding="utf8")
+        for expected in ("主代理独立完成", "better_sidebar", "delegation_plan", "默认均衡模式",
+                         "手动分工", "总 Token", "节省模式", "性能模式", "最少人数",
+                         "优先复用", "必要上下文", "简短汇报", "明确要求优先"):
+            self.assertIn(expected, text)
+        self.assertNotIn("优先用足", text)
+
     def test_legacy_requires_explicit_save_and_can_be_removed(self):
         original = "\ufeff原有规则\r\n".encode()
-        for template, default in ((V1, 10), (V2, 5), (_legacy_block(13, "\n"), 10),
+        for template, default in ((V1, 10), (V2, 5), (V3, 5), (_legacy_block(13, "\n"), 10),
                                   (_legacy_block(2, "\n"), 2), (_v2_block(21, "\n"), 5),
-                                  (_v2_block(3, "\n"), 3), (_v2_block(5, "\n"), 5)):
+                                  (_v2_block(3, "\n"), 3), (_v2_block(5, "\n"), 5),
+                                  (_v3_block(1, "\n"), 1), (_v3_block(10, "\n"), 10)):
             with self.subTest(header=template.splitlines()[0]):
                 old = original + b"\r\n" + template.replace("\n", "\r\n").encode()
                 self.base.write_bytes(old)
@@ -76,7 +94,9 @@ class Delegation(unittest.TestCase):
                 self.assertEqual(self.base.read_bytes(), old)
                 self.change(default)
                 updated = self.base.read_bytes()
-                self.assertIn(f"v3 default={default} ".encode(), updated)
+                self.assertIn(f"v4 default={default} ".encode(), updated)
+                self.assertIn(b"delegation_plan", updated)
+                self.assertNotIn("优先用足".encode(), updated)
                 self.assertNotIn(b"limit=", updated)
                 self.assertNotIn(b"\n", updated.replace(b"\r\n", b""))
                 with patch("delegation.os.replace", side_effect=AssertionError("duplicate write")):
@@ -90,6 +110,8 @@ class Delegation(unittest.TestCase):
     def test_modified_legacy_template_is_never_migrated(self):
         for changed in (V1.replace("主代理请", "主代理务必"), V1.replace("v1", "v2"), V1 * 2,
                         V2.replace("使用 5", "使用 7"), V2.replace("limit=", "default="), V1 + V2,
+                        V3.replace("优先用足", "尽量少用"), V3.replace("v3", "v4"), V3 * 2,
+                        V3.replace("default=5", "default=6"), _v3_block(11, "\n"),
                         _legacy_block(2**53, "\n"), _v2_block(2**53, "\n")):
             self.base.write_bytes(changed.encode())
             self.assertIn("error", read_preference(self.home))
